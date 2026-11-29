@@ -109,8 +109,25 @@ impl OpticalBackend for RuntimeOptics<'_> {
     }
 }
 
+/// Number of fttr downstream ports to bridge, from UCI
+/// `fttr.h3c.lan_ports` (1..=16). An absent or invalid value means "all",
+/// preserving the stock behaviour. Ports beyond the kmod's active-port count
+/// do not exist and are skipped by setup_bridge_limited.
+fn configured_lan_ports() -> usize {
+    const DEFAULT: usize = 16;
+    let Ok(view) = crate::config::load() else {
+        return DEFAULT;
+    };
+    let raw = view.option("h3c", "lan_ports").unwrap_or_default();
+    match raw.trim().parse::<usize>() {
+        Ok(n) if (1..=16).contains(&n) => n,
+        _ => DEFAULT,
+    }
+}
+
 fn setup_bridge() -> io::Result<()> {
-    crate::platform::openwrt::network::setup_bridge(&super::RESOURCES, "br-lan")
+    let ports = configured_lan_ports();
+    crate::platform::openwrt::network::setup_bridge_limited(&super::RESOURCES, "br-lan", ports)
 }
 
 fn start_ipc_server(

@@ -1,5 +1,21 @@
 use crate::{ipc::SubDevice, pon_engine::PonEngine};
 
+/// Number of fttr downstream ports actually bridged into br-lan, from the same
+/// UCI option bridge setup uses (`fttr.h3c.lan_ports`, 1..=16). Reporting this
+/// makes the backend status the single source of truth for topology/UI. An
+/// absent or invalid value means "all" (16), preserving stock behaviour.
+pub(super) fn reported_switch_port_count() -> u8 {
+    const DEFAULT: u8 = 16;
+    let Ok(view) = crate::config::load() else {
+        return DEFAULT;
+    };
+    let raw = view.option("h3c", "lan_ports").unwrap_or_default();
+    match raw.trim().parse::<u8>() {
+        Ok(n) if (1..=16).contains(&n) => n,
+        _ => DEFAULT,
+    }
+}
+
 pub(super) fn snapshot(
     engine: &PonEngine,
     services: &crate::controller::service::States,
@@ -10,7 +26,7 @@ pub(super) fn snapshot(
         services,
         sources,
         crate::platform::status::Hardware {
-            switch_port_count: 16,
+            switch_port_count: reported_switch_port_count(),
             supports_pinning: true,
             ranging_source: |id| {
                 format!(

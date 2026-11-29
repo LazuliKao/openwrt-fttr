@@ -36,7 +36,7 @@ static void fmcs_offload_cleanup(struct fmcs_priv *priv)
 	int i;
 
 	ASSERT_RTNL();
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++)
+	for (i = 0; i < FMCS_ACTIVE_FTTR_PORTS; i++)
 		if (priv->fttr_devs[i])
 			nf_flow_table_cleanup(priv->fttr_devs[i]);
 	if (lower)
@@ -105,7 +105,7 @@ static int fmcs_bridge_event(struct notifier_block *nb, unsigned long event, voi
 	if (!mask || !priv)
 		return NOTIFY_DONE;
 	rcu_read_lock();
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	for (i = 0; i < FMCS_ACTIVE_FTTR_PORTS; i++) {
 		struct net_device *port = priv->fttr_devs[i];
 
 		if ((mask & BIT(i)) && port &&
@@ -255,7 +255,7 @@ static void fmcs_lower_unlink(struct fmcs_priv *priv)
 	fmcs_offload_cleanup(priv);
 	nf_flow_table_cleanup(lower);
 	fmcs_bridge_unbind(priv, lower);
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++)
+	for (i = 0; i < FMCS_ACTIVE_FTTR_PORTS; i++)
 		netdev_upper_dev_unlink(lower, priv->fttr_devs[i]);
 	dev_put(lower);
 }
@@ -267,13 +267,13 @@ static int fmcs_lower_link(struct fmcs_priv *priv, struct net_device *lower)
 	ASSERT_RTNL();
 	if (lower->type != ARPHRD_ETHER || lower->mtu < ETH_MIN_MTU)
 		return -EINVAL;
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	for (i = 0; i < FMCS_ACTIVE_FTTR_PORTS; i++) {
 		ret = netdev_upper_dev_link(lower, priv->fttr_devs[i], NULL);
 		if (ret)
 			goto rollback;
 	}
 	/* All ports are registered before the notifier's initial replay. */
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	for (i = 0; i < FMCS_ACTIVE_FTTR_PORTS; i++) {
 		struct net_device *port = priv->fttr_devs[i];
 
 		if (port->mtu > lower->mtu) {
@@ -325,13 +325,13 @@ static int fmcs_netdev_event(struct notifier_block *nb,
 			struct netdev_notifier_info_ext *info = ptr;
 
 			/* Reject, rather than leave ports with an unusable MTU. */
-			for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++)
+			for (i = 0; i < FMCS_ACTIVE_FTTR_PORTS; i++)
 				if (priv->fttr_devs[i]->mtu > info->ext.mtu)
 					return notifier_from_errno(-EBUSY);
 		}
 		return NOTIFY_OK;
 	}
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	for (i = 0; i < FMCS_ACTIVE_FTTR_PORTS; i++) {
 		if (dev != priv->fttr_devs[i] ||
 		    !((routed_offload_mask | READ_ONCE(bridge_offload_mask)) & BIT(i)))
 			continue;
@@ -913,7 +913,7 @@ int fmcs_netdevs_init(struct fmcs_priv *priv)
 	}
 
 	/* Create downstream DSA-style switch ports fttr1 ~ fttr16 */
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	for (i = 0; i < FMCS_ACTIVE_FTTR_PORTS; i++) {
 		char ifname[IFNAMSIZ];
 		struct net_device *dev;
 		struct fmcs_fttr_port_priv *port_priv;
@@ -1015,7 +1015,7 @@ void fmcs_netdevs_exit(struct fmcs_priv *priv)
 	fmcs_lower_unlink(priv);
 	rtnl_unlock();
 
-	for (i = 0; i < FMCS_MAX_FTTR_PORTS; i++) {
+	for (i = 0; i < FMCS_ACTIVE_FTTR_PORTS; i++) {
 		if (priv->fttr_devs[i]) {
 			unregister_netdev(priv->fttr_devs[i]);
 			free_netdev(priv->fttr_devs[i]);
