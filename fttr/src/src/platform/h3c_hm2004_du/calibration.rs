@@ -369,7 +369,10 @@ impl Compensator {
             return Ok(());
         }
         let status = &mut runtime.compensation;
-        let immediate = !status.enabled || status.reason == "awaiting_first_check";
+        // Only a freshly applied snapshot ("awaiting_first_check") is checked
+        // immediately. After a failed write the status is disabled, but that must
+        // not retry on every PLOAM loop tick; it should follow the 60 s cadence.
+        let immediate = status.reason == "awaiting_first_check";
         status.enabled = true;
         if !immediate && self.next.is_some_and(|next| now < next) {
             return Ok(());
@@ -380,7 +383,9 @@ impl Compensator {
             .ok()
             .and_then(|d| u32::try_from(d.as_secs()).ok());
         status.last_check_unix = timestamp;
-        let result = io.enabled().and_then(|enabled| {
+        let enabled = io.enabled();
+        let reset_observed = enabled.as_ref().is_ok_and(|state| !*state);
+        let result = enabled.and_then(|enabled| {
             if !enabled {
                 return Err(io::Error::other("BOSA reset line is not released"));
             }
@@ -395,11 +400,18 @@ impl Compensator {
                 Ok(())
             }
             Err(e) => {
-                runtime.hardware_applied = false;
+                // Only an observed hardware reset (FPGA 0x84 == 0) proves the live
+                // calibration image was lost. A transient read/write failure (torn
+                // I2C readback, one failed temperature write) keeps the BOSA
+                // programmed: retain hardware_applied so the next 60 s cycle retries
+                // and the diagnostics stay visible instead of requiring a reboot.
+                if reset_observed {
+                    runtime.hardware_applied = false;
+                    bosa::invalidate_optical_cache();
+                }
                 status.enabled = false;
                 status.reason = "write_failed".into();
                 status.error = Some(e.to_string());
-                bosa::invalidate_optical_cache();
                 Err(e)
             }
         }
@@ -558,9 +570,13 @@ mod tests {
             .poll_runtime(&mut runtime, Instant::now(), true, &mut hw)
             .is_err());
         assert_eq!(hw.registers[&6], 0x42);
-        assert!(!runtime.hardware_applied);
+        assert!(runtime.hardware_applied);
         assert_eq!(runtime.compensation.reason, "write_failed");
         let reads = hw.reads;
+        // A transient write failure must not park compensation (and hide the
+        // diagnostics) until a reboot: the next 60 s cycle retries. Here the
+        // partial write already left the code pair correct, so the retry reports
+        // "unchanged" and succeeds.
         task.poll_runtime(
             &mut runtime,
             Instant::now() + Duration::from_secs(60),
@@ -568,9 +584,11 @@ mod tests {
             &mut hw,
         )
         .unwrap();
-        assert_eq!(hw.reads, reads);
+        assert!(hw.reads > reads);
+        assert!(runtime.hardware_applied);
         runtime.transition(Some(stock()), |_| Ok(())).unwrap();
         hw.disabled = true;
+        let reads = hw.reads;
         assert!(task
             .poll_runtime(&mut runtime, Instant::now(), true, &mut hw)
             .is_err());
