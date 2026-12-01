@@ -1,6 +1,6 @@
-//! UX3326S downlink optical transceiver control via the Cane FPGA internal I2C
-//! master (`0x70..0x7d`), factory calibration (`bosa_olt_calibration` /
-//! `rtkoltbosa_k.bin`), and honest raw DDM telemetry.
+//! Downlink OLT BOSA (`UX3326S`, `GN25L99`, `TSO40201`) transceiver control
+//! via the FPGA internal I2C master (`0x70..0x7d`), factory calibration
+//! (`bosa_olt_calibration` / `rtkoltbosa_k.bin`), and calibrated DDMI telemetry.
 use super::fpga::{CaneBus, CaneDevice, CaneOlt};
 use fttr_api::{
     MeasurementEvidence, NativeCalibrationApplication, NativeCalibrationInfo,
@@ -12,7 +12,7 @@ use std::{
     fs, io,
     path::Path,
     sync::{Mutex, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const REG_I2C_BUS: u32 = 0x70;
@@ -38,6 +38,9 @@ pub const TSO40201_REG_COUNT: usize = 96;
 const CAL_CHECKSUM_INDEX: usize = 2;
 const CAL_CHIP_TYPE_INDEX: usize = 3;
 const CAL_I2C_ADDR_INDEX: usize = 4;
+const CAL_DDM_HEADER_OFFSET: usize = 0x08;
+const CAL_DDM_HEADER_BYTES: usize = 20;
+const DDM_SAMPLE_MAX_AGE: Duration = Duration::from_secs(30);
 
 const CAL_FILE_CANDIDATES: &[&str] = &[
     "/etc/rtkoltbosa_k.bin",
@@ -62,6 +65,96 @@ pub struct Ux3326sRawDdm {
     pub vcc_raw: u16,
 }
 
+/// Per-channel DDMI calibration coefficients stored in the `bosa_olt_calibration`
+/// / `rtkoltbosa_k.bin` header (`blob[0x08..0x1c]`), shared by `UX3326S`,
+/// `GN25L99`, and `TSO40201` in stock `rtkoltbosa`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DdmCalibration {
+    pub tx_slope: u16,
+    pub tx_offset: i16,
+    pub rx_slope: u16,
+    pub rx_offset: i16,
+    pub temp_slope: u16,
+    pub temp_offset: i16,
+    pub bias_slope: u16,
+    pub bias_offset: i16,
+    pub vcc_slope: u16,
+    pub vcc_offset: i16,
+}
+
+impl DdmCalibration {
+    pub fn from_blob_header(raw: &[u8]) -> Option<Self> {
+        if raw.len() < CAL_DDM_HEADER_OFFSET + CAL_DDM_HEADER_BYTES {
+            return None;
+        }
+        let u16_be = |off: usize| u16::from_be_bytes([raw[off], raw[off + 1]]);
+        let i16_be = |off: usize| i16::from_be_bytes([raw[off], raw[off + 1]]);
+        Some(Self {
+            tx_slope: u16_be(0x08),
+            tx_offset: i16_be(0x0a),
+            rx_slope: u16_be(0x0c),
+            rx_offset: i16_be(0x0e),
+            temp_slope: u16_be(0x10),
+            temp_offset: i16_be(0x12),
+            bias_slope: u16_be(0x14),
+            bias_offset: i16_be(0x16),
+            vcc_slope: u16_be(0x18),
+            vcc_offset: i16_be(0x1a),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalibratedDdm {
+    pub temperature_celsius: Option<f32>,
+    pub vcc_voltage: Option<f32>,
+    pub laser_bias_current_ma: Option<f32>,
+    pub tx_power_dbm: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DdmRegisters {
+    temp: u8,
+    vcc: u8,
+    bias: u8,
+    tx_power: u8,
+    select_page_zero: bool,
+}
+
+fn ddm_registers_for_chip_type(chip_type: u8) -> DdmRegisters {
+    match chip_type {
+        CHIP_TYPE_GN25L99 => DdmRegisters {
+            temp: 0x66,
+            vcc: 0x70,
+            bias: 0x6a,
+            tx_power: 0x6c,
+            select_page_zero: false,
+        },
+        CHIP_TYPE_TSO40201 => DdmRegisters {
+            temp: 0x26,
+            vcc: 0x32,
+            bias: 0x2a,
+            tx_power: 0x2c,
+            select_page_zero: false,
+        },
+        _ => DdmRegisters {
+            temp: 0x2e,
+            vcc: 0x30,
+            bias: 0x32,
+            tx_power: 0x34,
+            select_page_zero: true,
+        },
+    }
+}
+
+pub fn chip_name_for_type(chip_type: u8) -> &'static str {
+    match chip_type {
+        CHIP_TYPE_GN25L99 => "GN25L99",
+        CHIP_TYPE_TSO40201 => "TSO40201",
+        _ => "UX3326S",
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CalibrationBlob {
     pub source: String,
@@ -69,45 +162,58 @@ pub struct CalibrationBlob {
     pub chip_type: u8,
     pub i2c_addr: u8,
     pub registers: Vec<u8>,
+    pub ddm_cal: Option<DdmCalibration>,
     pub is_fallback: bool,
 }
 
 impl CalibrationBlob {
     pub fn chip_name(&self) -> &'static str {
-        match self.chip_type {
-            CHIP_TYPE_GN25L99 => "GN25L99",
-            CHIP_TYPE_TSO40201 => "TSO40201",
-            _ => "UX3326S",
-        }
+        chip_name_for_type(self.chip_type)
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ActiveBosa {
+    chip_type: u8,
+    i2c_addr: u8,
+    ddm_cal: Option<DdmCalibration>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DdmSample {
+    at: Instant,
+    chip_type: u8,
+    raw: Ux3326sRawDdm,
+}
+
 static APPLICATION: OnceLock<Mutex<NativeCalibrationApplication>> = OnceLock::new();
-static LAST_DDM: OnceLock<Mutex<Option<Ux3326sRawDdm>>> = OnceLock::new();
-static ACTIVE_BOSA: OnceLock<Mutex<(u8, u8)>> = OnceLock::new();
+static LAST_DDM: OnceLock<Mutex<Option<DdmSample>>> = OnceLock::new();
+static ACTIVE_BOSA: OnceLock<Mutex<ActiveBosa>> = OnceLock::new();
 
 fn application_state() -> &'static Mutex<NativeCalibrationApplication> {
     APPLICATION.get_or_init(|| Mutex::new(Default::default()))
 }
 
-fn ddm_state() -> &'static Mutex<Option<Ux3326sRawDdm>> {
+fn ddm_state() -> &'static Mutex<Option<DdmSample>> {
     LAST_DDM.get_or_init(|| Mutex::new(None))
 }
 
-fn active_bosa_state() -> &'static Mutex<(u8, u8)> {
-    ACTIVE_BOSA.get_or_init(|| Mutex::new((CHIP_TYPE_UX3326, UX3326S_ADDR_WRITE as u8)))
+fn active_bosa_state() -> &'static Mutex<ActiveBosa> {
+    ACTIVE_BOSA.get_or_init(|| {
+        Mutex::new(ActiveBosa {
+            chip_type: CHIP_TYPE_UX3326,
+            i2c_addr: UX3326S_ADDR_WRITE as u8,
+            ddm_cal: None,
+        })
+    })
 }
 
 pub fn active_chip_name() -> &'static str {
     let chip_type = active_bosa_state()
         .lock()
-        .map(|g| g.0)
+        .map(|g| g.chip_type)
         .unwrap_or(CHIP_TYPE_UX3326);
-    match chip_type {
-        CHIP_TYPE_GN25L99 => "GN25L99",
-        CHIP_TYPE_TSO40201 => "TSO40201",
-        _ => "UX3326S",
-    }
+    chip_name_for_type(chip_type)
 }
 
 fn reg_count_for_chip_type(chip_type: u8) -> usize {
@@ -173,12 +279,14 @@ pub fn load_factory_calibration() -> io::Result<CalibrationBlob> {
     if let Ok(dev) = CaneDevice::open() {
         if let Ok(raw) = dev.read_nvmem_calibration() {
             if let Ok((chip_type, i2c_addr, registers)) = validate_calibration_blob_full(&raw) {
+                let ddm_cal = DdmCalibration::from_blob_header(&raw);
                 return Ok(CalibrationBlob {
                     source: "nvmem:bosa_olt_calibration".into(),
                     raw,
                     chip_type,
                     i2c_addr,
                     registers,
+                    ddm_cal,
                     is_fallback: false,
                 });
             }
@@ -188,12 +296,14 @@ pub fn load_factory_calibration() -> io::Result<CalibrationBlob> {
     for path in CAL_FILE_CANDIDATES {
         if let Ok(raw) = fs::read(path) {
             if let Ok((chip_type, i2c_addr, registers)) = validate_calibration_blob_full(&raw) {
+                let ddm_cal = DdmCalibration::from_blob_header(&raw);
                 return Ok(CalibrationBlob {
                     source: (*path).into(),
                     raw,
                     chip_type,
                     i2c_addr,
                     registers,
+                    ddm_cal,
                     is_fallback: false,
                 });
             }
@@ -208,6 +318,7 @@ pub fn load_factory_calibration() -> io::Result<CalibrationBlob> {
         chip_type: CHIP_TYPE_UX3326,
         i2c_addr: UX3326S_ADDR_WRITE as u8,
         registers: registers.to_vec(),
+        ddm_cal: None,
         is_fallback: true,
     })
 }
@@ -219,12 +330,14 @@ pub fn load_calibration_file(path: &Path, offset: u64) -> io::Result<Calibration
     let mut raw = Vec::new();
     file.take(CAL_MAX_BYTES_FILE as u64).read_to_end(&mut raw)?;
     let (chip_type, i2c_addr, registers) = validate_calibration_blob_full(&raw)?;
+    let ddm_cal = DdmCalibration::from_blob_header(&raw);
     Ok(CalibrationBlob {
         source: path.display().to_string(),
         raw,
         chip_type,
         i2c_addr,
         registers,
+        ddm_cal,
         is_fallback: false,
     })
 }
@@ -296,7 +409,7 @@ pub fn bosa_read_reg_at<B: CaneBus>(
 pub fn ux3326s_write_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8, val: u8) -> io::Result<()> {
     let addr = active_bosa_state()
         .lock()
-        .map(|s| s.1)
+        .map(|s| s.i2c_addr)
         .unwrap_or(UX3326S_ADDR_WRITE as u8);
     bosa_write_reg_at(olt, addr, reg, val)
 }
@@ -304,7 +417,7 @@ pub fn ux3326s_write_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8, val: u8) -> 
 pub fn ux3326s_read_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8) -> io::Result<u8> {
     let addr = active_bosa_state()
         .lock()
-        .map(|s| s.1)
+        .map(|s| s.i2c_addr)
         .unwrap_or(UX3326S_ADDR_WRITE as u8);
     bosa_read_reg_at(olt, addr, reg)
 }
@@ -334,7 +447,14 @@ pub fn program_calibration<B: CaneBus>(
 ) -> io::Result<NativeCalibrationApplication> {
     checkpoint()?;
     if let Ok(mut state) = active_bosa_state().lock() {
-        *state = (blob.chip_type, blob.i2c_addr);
+        *state = ActiveBosa {
+            chip_type: blob.chip_type,
+            i2c_addr: blob.i2c_addr,
+            ddm_cal: blob.ddm_cal,
+        };
+    }
+    if let Ok(mut ddm) = ddm_state().lock() {
+        *ddm = None;
     }
 
     let needs_ux3326_unlock =
@@ -445,90 +565,213 @@ pub fn info() -> NativeCalibrationInfo {
     }
 }
 
-pub fn read_raw_ddm<B: CaneBus>(olt: &mut CaneOlt<B>) -> io::Result<Ux3326sRawDdm> {
-    let (chip_type, i2c_addr) = active_bosa_state()
-        .lock()
-        .map(|s| *s)
-        .unwrap_or((CHIP_TYPE_UX3326, UX3326S_ADDR_WRITE as u8));
-    if chip_type != CHIP_TYPE_GN25L99 && chip_type != CHIP_TYPE_TSO40201 {
+fn scale_u16_wrapping(raw: u16, slope: u16, offset: i16) -> u16 {
+    let scaled = ((f64::from(raw) * f64::from(slope)) / 256.0) as u32 as u16;
+    scaled.wrapping_add(offset as u16)
+}
+
+fn convert_temperature(raw: u16, slope: u16, offset: i16) -> Option<f32> {
+    if slope == 0 {
+        return None;
+    }
+    let sff = scale_u16_wrapping(raw, slope, offset) as i16;
+    let val = (f64::from(sff) / 256.0) as f32;
+    val.is_finite().then_some(val)
+}
+
+fn convert_vcc(raw: u16, slope: u16, offset: i16) -> Option<f32> {
+    if slope == 0 {
+        return None;
+    }
+    let sff = scale_u16_wrapping(raw, slope, offset);
+    let val = (f64::from(sff) * 0.0001) as f32;
+    val.is_finite().then_some(val)
+}
+
+fn convert_bias(raw: u16, slope: u16, offset: i16) -> Option<f32> {
+    if slope == 0 {
+        return None;
+    }
+    let sff = scale_u16_wrapping(raw, slope, offset);
+    let val = (f64::from(sff) * 0.002) as f32;
+    val.is_finite().then_some(val)
+}
+
+fn convert_tx_power(raw: u16, slope: u16, offset: i16) -> Option<f32> {
+    if slope == 0 {
+        return None;
+    }
+    let lin = (f64::from(raw) * f64::from(slope)) / 256.0 + f64::from(offset);
+    if lin > 0.0 {
+        let dbm = 10.0 * lin.log10() - 40.0;
+        dbm.is_finite().then_some(dbm as f32)
+    } else {
+        None
+    }
+}
+
+/// Converts raw 16-bit BOSA ADC registers using the stock `rtkoltbosa`
+/// calibration header formulas (`UX3326S`, `GN25L99`, and `TSO40201`).
+pub fn convert_ddm(raw: Ux3326sRawDdm, cal: &DdmCalibration) -> CalibratedDdm {
+    CalibratedDdm {
+        temperature_celsius: convert_temperature(raw.temp_raw, cal.temp_slope, cal.temp_offset),
+        vcc_voltage: convert_vcc(raw.vcc_raw, cal.vcc_slope, cal.vcc_offset),
+        laser_bias_current_ma: convert_bias(raw.bias_raw, cal.bias_slope, cal.bias_offset),
+        tx_power_dbm: convert_tx_power(raw.tx_power_raw, cal.tx_slope, cal.tx_offset),
+    }
+}
+
+pub fn read_raw_ddm_for<B: CaneBus>(
+    olt: &mut CaneOlt<B>,
+    chip_type: u8,
+    i2c_addr: u8,
+) -> io::Result<Ux3326sRawDdm> {
+    let regs = ddm_registers_for_chip_type(chip_type);
+    if regs.select_page_zero {
         bosa_write_reg_at(olt, i2c_addr, 0x7f, 0x00)?;
     }
-    let read_u16 = |olt: &mut CaneOlt<B>, hi_reg: u8, lo_reg: u8| -> io::Result<u16> {
-        let hi = bosa_read_reg_at(olt, i2c_addr, hi_reg)?;
-        let lo = bosa_read_reg_at(olt, i2c_addr, lo_reg)?;
+    let read_u16 = |olt: &mut CaneOlt<B>, base_reg: u8| -> io::Result<u16> {
+        let hi = bosa_read_reg_at(olt, i2c_addr, base_reg)?;
+        let lo = bosa_read_reg_at(olt, i2c_addr, base_reg.wrapping_add(1))?;
         Ok(u16::from_be_bytes([hi, lo]))
     };
-    let ddm = Ux3326sRawDdm {
-        bias_raw: read_u16(olt, 0x30, 0x31)?,
-        temp_raw: read_u16(olt, 0x32, 0x33)?,
-        tx_power_raw: read_u16(olt, 0x34, 0x35)?,
-        vcc_raw: read_u16(olt, 0x36, 0x37)?,
-    };
+    Ok(Ux3326sRawDdm {
+        temp_raw: read_u16(olt, regs.temp)?,
+        vcc_raw: read_u16(olt, regs.vcc)?,
+        bias_raw: read_u16(olt, regs.bias)?,
+        tx_power_raw: read_u16(olt, regs.tx_power)?,
+    })
+}
+
+pub fn read_raw_ddm<B: CaneBus>(olt: &mut CaneOlt<B>) -> io::Result<Ux3326sRawDdm> {
+    let active = active_bosa_state()
+        .lock()
+        .map(|s| *s)
+        .unwrap_or(ActiveBosa {
+            chip_type: CHIP_TYPE_UX3326,
+            i2c_addr: UX3326S_ADDR_WRITE as u8,
+            ddm_cal: None,
+        });
+    let ddm = read_raw_ddm_for(olt, active.chip_type, active.i2c_addr)?;
     if let Ok(mut guard) = ddm_state().lock() {
-        *guard = Some(ddm);
+        *guard = Some(DdmSample {
+            at: Instant::now(),
+            chip_type: active.chip_type,
+            raw: ddm,
+        });
     }
     Ok(ddm)
 }
 
-pub fn snapshot_ddm_evidence() -> ([Option<f32>; 4], BTreeMap<String, MeasurementEvidence>) {
-    let raw = ddm_state().lock().ok().and_then(|g| *g);
-    let source = format!("{} FPGA-I2C", active_chip_name());
+fn build_ddm_evidence(
+    active: ActiveBosa,
+    sample: Option<DdmSample>,
+    now: Instant,
+) -> ([Option<f32>; 4], BTreeMap<String, MeasurementEvidence>) {
+    let chip_name = chip_name_for_type(active.chip_type);
+    let regs = ddm_registers_for_chip_type(active.chip_type);
     let mut evidence = BTreeMap::new();
-    // Report raw ADC evidence honestly without fabricating uncalibrated floats.
-    match raw {
-        Some(ddm) => {
+    let channels = [
+        ("temperature_celsius", "C", regs.temp),
+        ("vcc_voltage", "V", regs.vcc),
+        ("laser_bias_current_ma", "mA", regs.bias),
+        ("tx_power_dbm", "dBm", regs.tx_power),
+    ];
+
+    let sample = sample.filter(|s| s.chip_type == active.chip_type);
+    let Some(sample) = sample else {
+        for (field, unit, reg) in channels {
+            let source = format!("{chip_name} FPGA-I2C reg 0x{reg:02x}/0x{:02x}", reg + 1);
             evidence.insert(
-                "temperature_celsius".into(),
-                MeasurementEvidence::unavailable(
-                    &source,
-                    "C",
-                    format!("uncalibrated_adc_raw=0x{:04x}", ddm.temp_raw),
-                ),
-            );
-            evidence.insert(
-                "vcc_voltage".into(),
-                MeasurementEvidence::unavailable(
-                    &source,
-                    "V",
-                    format!("uncalibrated_adc_raw=0x{:04x}", ddm.vcc_raw),
-                ),
-            );
-            evidence.insert(
-                "laser_bias_current_ma".into(),
-                MeasurementEvidence::unavailable(
-                    &source,
-                    "mA",
-                    format!("uncalibrated_adc_raw=0x{:04x}", ddm.bias_raw),
-                ),
-            );
-            evidence.insert(
-                "tx_power_dbm".into(),
-                MeasurementEvidence::unavailable(
-                    &source,
-                    "dBm",
-                    format!("uncalibrated_adc_raw=0x{:04x}", ddm.tx_power_raw),
-                ),
+                field.into(),
+                MeasurementEvidence::unavailable(&source, unit, "transceiver_sample_pending"),
             );
         }
-        None => {
-            for (field, unit) in [
-                ("temperature_celsius", "C"),
-                ("vcc_voltage", "V"),
-                ("laser_bias_current_ma", "mA"),
-                ("tx_power_dbm", "dBm"),
-            ] {
-                evidence.insert(
-                    field.into(),
-                    MeasurementEvidence::unavailable(
-                        &source,
-                        unit,
-                        "transceiver_sample_pending",
-                    ),
-                );
-            }
+        return ([None, None, None, None], evidence);
+    };
+
+    let age = now.saturating_duration_since(sample.at);
+    if age > DDM_SAMPLE_MAX_AGE {
+        for (field, unit, reg) in channels {
+            let source = format!("{chip_name} FPGA-I2C reg 0x{reg:02x}/0x{:02x}", reg + 1);
+            evidence.insert(
+                field.into(),
+                MeasurementEvidence::unavailable(&source, unit, "sample_expired"),
+            );
         }
+        return ([None, None, None, None], evidence);
     }
-    ([None, None, None, None], evidence)
+
+    let raws = [
+        sample.raw.temp_raw,
+        sample.raw.vcc_raw,
+        sample.raw.bias_raw,
+        sample.raw.tx_power_raw,
+    ];
+
+    let Some(cal) = active.ddm_cal else {
+        for ((field, unit, reg), raw) in channels.into_iter().zip(raws) {
+            let source = format!("{chip_name} FPGA-I2C reg 0x{reg:02x}/0x{:02x}", reg + 1);
+            evidence.insert(
+                field.into(),
+                MeasurementEvidence::unavailable(
+                    &source,
+                    unit,
+                    format!("uncalibrated_adc_raw=0x{raw:04x}"),
+                ),
+            );
+        }
+        return ([None, None, None, None], evidence);
+    };
+
+    let converted = convert_ddm(sample.raw, &cal);
+    let values = [
+        converted.temperature_celsius,
+        converted.vcc_voltage,
+        converted.laser_bias_current_ma,
+        converted.tx_power_dbm,
+    ];
+    let slopes = [cal.temp_slope, cal.vcc_slope, cal.bias_slope, cal.tx_slope];
+    let age_secs = age.as_secs();
+
+    for (((field, unit, reg), raw), (val, slope)) in channels
+        .into_iter()
+        .zip(raws)
+        .zip(values.into_iter().zip(slopes))
+    {
+        let source = format!("{chip_name} FPGA-I2C reg 0x{reg:02x}/0x{:02x}", reg + 1);
+        let ev = if val.is_some() {
+            let mut ev = MeasurementEvidence::observed(&source, unit, format!("0x{raw:04x}"));
+            ev.age_seconds = Some(age_secs);
+            ev
+        } else {
+            let reason = if slope == 0 {
+                format!("channel_uncalibrated (raw=0x{raw:04x})")
+            } else {
+                format!("tx_power_non_positive (raw=0x{raw:04x})")
+            };
+            let mut ev = MeasurementEvidence::unavailable(&source, unit, reason);
+            ev.raw = Some(format!("0x{raw:04x}"));
+            ev.age_seconds = Some(age_secs);
+            ev
+        };
+        evidence.insert(field.into(), ev);
+    }
+
+    (values, evidence)
+}
+
+pub fn snapshot_ddm_evidence() -> ([Option<f32>; 4], BTreeMap<String, MeasurementEvidence>) {
+    let active = active_bosa_state()
+        .lock()
+        .map(|s| *s)
+        .unwrap_or(ActiveBosa {
+            chip_type: CHIP_TYPE_UX3326,
+            i2c_addr: UX3326S_ADDR_WRITE as u8,
+            ddm_cal: None,
+        });
+    let sample = ddm_state().lock().ok().and_then(|g| *g);
+    build_ddm_evidence(active, sample, Instant::now())
 }
 
 #[cfg(test)]
@@ -536,17 +779,96 @@ mod tests {
     use super::*;
     use crate::platform::tianyi_tyfza1::fpga::tests::MockCaneBus;
 
-    #[test]
-    fn calibration_blob_xor_checksum_validates_and_rejects_corruption() {
-        let mut blob = vec![0u8; CAL_MIN_BLOB_BYTES];
-        blob[CAL_REG_OFFSET..CAL_REG_OFFSET + CAL_REG_COUNT].copy_from_slice(&UX3326S_DEFAULT_CAL);
+    static GLOBAL_BOSA_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    fn lock_global_bosa_test() -> std::sync::MutexGuard<'static, ()> {
+        GLOBAL_BOSA_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn make_signed_blob(chip_type: u8, i2c_addr: u8, ddm_cal: DdmCalibration) -> Vec<u8> {
+        let mut raw = vec![0u8; CAL_MIN_BLOB_BYTES];
+        raw[0..2].copy_from_slice(&(CAL_MIN_BLOB_BYTES as u16).to_be_bytes());
+        raw[CAL_CHIP_TYPE_INDEX] = chip_type;
+        raw[CAL_I2C_ADDR_INDEX] = i2c_addr;
+        raw[0x08..0x0a].copy_from_slice(&ddm_cal.tx_slope.to_be_bytes());
+        raw[0x0a..0x0c].copy_from_slice(&ddm_cal.tx_offset.to_be_bytes());
+        raw[0x0c..0x0e].copy_from_slice(&ddm_cal.rx_slope.to_be_bytes());
+        raw[0x0e..0x10].copy_from_slice(&ddm_cal.rx_offset.to_be_bytes());
+        raw[0x10..0x12].copy_from_slice(&ddm_cal.temp_slope.to_be_bytes());
+        raw[0x12..0x14].copy_from_slice(&ddm_cal.temp_offset.to_be_bytes());
+        raw[0x14..0x16].copy_from_slice(&ddm_cal.bias_slope.to_be_bytes());
+        raw[0x16..0x18].copy_from_slice(&ddm_cal.bias_offset.to_be_bytes());
+        raw[0x18..0x1a].copy_from_slice(&ddm_cal.vcc_slope.to_be_bytes());
+        raw[0x1a..0x1c].copy_from_slice(&ddm_cal.vcc_offset.to_be_bytes());
+        raw
+    }
+
+    fn sign_blob(raw: &mut [u8]) {
         let mut xor_sum = 0u8;
-        for (i, &b) in blob.iter().enumerate() {
+        for (i, &b) in raw[..CAL_MIN_BLOB_BYTES].iter().enumerate() {
             if i != CAL_CHECKSUM_INDEX {
                 xor_sum ^= b;
             }
         }
-        blob[CAL_CHECKSUM_INDEX] = xor_sum;
+        raw[CAL_CHECKSUM_INDEX] = xor_sum;
+    }
+
+    struct I2cMock {
+        inner: MockCaneBus,
+        i2c_regs: [u8; 256],
+        writes: Vec<(u8, u8)>,
+        reads: Vec<u8>,
+    }
+
+    impl I2cMock {
+        fn new() -> Self {
+            Self {
+                inner: MockCaneBus::new_ready(),
+                i2c_regs: [0; 256],
+                writes: Vec::new(),
+                reads: Vec::new(),
+            }
+        }
+    }
+
+    impl CaneBus for I2cMock {
+        fn read_reg(&mut self, addr: u32) -> io::Result<u32> {
+            if addr == REG_I2C_CMD || addr == REG_I2C_ERR {
+                return Ok(0);
+            }
+            if addr == REG_I2C_RX {
+                let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as u8;
+                self.reads.push(off);
+                return Ok(u32::from(self.i2c_regs[off as usize]));
+            }
+            self.inner.read_reg(addr)
+        }
+        fn write_reg(&mut self, addr: u32, val: u32) -> io::Result<()> {
+            self.inner.write_reg(addr, val)?;
+            if addr == REG_I2C_CMD
+                && val == 1
+                && self.inner.read_reg(REG_I2C_DEV)? == UX3326S_ADDR_WRITE
+            {
+                let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as u8;
+                let data = (self.inner.read_reg(REG_I2C_TX)? & 0xff) as u8;
+                self.i2c_regs[off as usize] = data;
+                self.writes.push((off, data));
+            }
+            Ok(())
+        }
+        fn reset_pulse(&mut self, low_ms: u32, settle_ms: u32) -> io::Result<()> {
+            self.inner.reset_pulse(low_ms, settle_ms)
+        }
+        fn sleep(&mut self, _: Duration) {}
+    }
+
+    #[test]
+    fn calibration_blob_xor_checksum_validates_and_rejects_corruption() {
+        let mut blob = vec![0u8; CAL_MIN_BLOB_BYTES];
+        blob[CAL_REG_OFFSET..CAL_REG_OFFSET + CAL_REG_COUNT].copy_from_slice(&UX3326S_DEFAULT_CAL);
+        sign_blob(&mut blob);
 
         let parsed = validate_calibration_blob(&blob).unwrap();
         assert_eq!(parsed, UX3326S_DEFAULT_CAL);
@@ -558,49 +880,15 @@ mod tests {
 
     #[test]
     fn ux3326s_i2c_unlock_and_program_execute_exact_sequence() {
-        struct I2cMock {
-            inner: MockCaneBus,
-            i2c_regs: [u8; 256],
-        }
-        impl CaneBus for I2cMock {
-            fn read_reg(&mut self, addr: u32) -> io::Result<u32> {
-                if addr == REG_I2C_CMD || addr == REG_I2C_ERR {
-                    return Ok(0);
-                }
-                if addr == REG_I2C_RX {
-                    let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as usize;
-                    return Ok(u32::from(self.i2c_regs[off]));
-                }
-                self.inner.read_reg(addr)
-            }
-            fn write_reg(&mut self, addr: u32, val: u32) -> io::Result<()> {
-                self.inner.write_reg(addr, val)?;
-                if addr == REG_I2C_CMD
-                    && val == 1
-                    && self.inner.read_reg(REG_I2C_DEV)? == UX3326S_ADDR_WRITE
-                {
-                    let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as usize;
-                    let data = (self.inner.read_reg(REG_I2C_TX)? & 0xff) as u8;
-                    self.i2c_regs[off] = data;
-                }
-                Ok(())
-            }
-            fn reset_pulse(&mut self, low_ms: u32, settle_ms: u32) -> io::Result<()> {
-                self.inner.reset_pulse(low_ms, settle_ms)
-            }
-            fn sleep(&mut self, _: Duration) {}
-        }
-
-        let mut olt = CaneOlt::new(I2cMock {
-            inner: MockCaneBus::new_ready(),
-            i2c_regs: [0; 256],
-        });
+        let _guard = lock_global_bosa_test();
+        let mut olt = CaneOlt::new(I2cMock::new());
         let blob = CalibrationBlob {
             source: "test".into(),
             raw: UX3326S_DEFAULT_CAL.to_vec(),
             chip_type: CHIP_TYPE_UX3326,
             i2c_addr: UX3326S_ADDR_WRITE as u8,
             registers: UX3326S_DEFAULT_CAL.to_vec(),
+            ddm_cal: None,
             is_fallback: true,
         };
         let receipt = program_calibration(&mut olt, &blob, || Ok(())).unwrap();
@@ -611,81 +899,61 @@ mod tests {
         assert_eq!(olt.bus().i2c_regs[0x00], 0x0d);
         assert_eq!(olt.bus().i2c_regs[0x37], 0x20);
 
+        // UX3326S ADC register map: 0x2e=temp, 0x30=vcc, 0x32=bias, 0x34=tx_power.
+        olt.bus_mut().i2c_regs[0x2e] = 0x26;
+        olt.bus_mut().i2c_regs[0x2f] = 0x80;
         let ddm = read_raw_ddm(&mut olt).unwrap();
-        assert_eq!(ddm.bias_raw, 0x2401);
-        assert_eq!(ddm.temp_raw, 0x0299);
+        assert_eq!(ddm.temp_raw, 0x2680);
+        assert_eq!(ddm.vcc_raw, 0x2401);
+        assert_eq!(ddm.bias_raw, 0x0299);
         assert_eq!(ddm.tx_power_raw, 0x0372);
-        assert_eq!(ddm.vcc_raw, 0x4020);
+
+        // Fallback calibration has no DDMI header, so floats stay None honestly.
+        let (values, ev) = snapshot_ddm_evidence();
+        assert_eq!(values, [None, None, None, None]);
+        assert_eq!(
+            ev["temperature_celsius"].reason.as_deref(),
+            Some("uncalibrated_adc_raw=0x2680")
+        );
     }
 
     #[test]
     fn gn25l99_calibration_writes_full_128_bytes_without_ux3326_unlock() {
-        struct GnMock {
-            inner: MockCaneBus,
-            i2c_regs: [u8; 256],
-            writes: Vec<(u8, u8)>,
-        }
-        impl CaneBus for GnMock {
-            fn read_reg(&mut self, addr: u32) -> io::Result<u32> {
-                if addr == REG_I2C_CMD || addr == REG_I2C_ERR {
-                    return Ok(0);
-                }
-                if addr == REG_I2C_RX {
-                    let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as usize;
-                    return Ok(u32::from(self.i2c_regs[off]));
-                }
-                self.inner.read_reg(addr)
-            }
-            fn write_reg(&mut self, addr: u32, val: u32) -> io::Result<()> {
-                self.inner.write_reg(addr, val)?;
-                if addr == REG_I2C_CMD
-                    && val == 1
-                    && self.inner.read_reg(REG_I2C_DEV)? == UX3326S_ADDR_WRITE
-                {
-                    let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as u8;
-                    let data = (self.inner.read_reg(REG_I2C_TX)? & 0xff) as u8;
-                    self.i2c_regs[off as usize] = data;
-                    self.writes.push((off, data));
-                }
-                Ok(())
-            }
-            fn reset_pulse(&mut self, low_ms: u32, settle_ms: u32) -> io::Result<()> {
-                self.inner.reset_pulse(low_ms, settle_ms)
-            }
-            fn sleep(&mut self, _: Duration) {}
-        }
-
-        let mut raw = vec![0u8; CAL_MIN_BLOB_BYTES];
-        raw[CAL_CHIP_TYPE_INDEX] = CHIP_TYPE_GN25L99;
-        raw[CAL_I2C_ADDR_INDEX] = 0xd0;
+        let _guard = lock_global_bosa_test();
+        let cal = DdmCalibration {
+            tx_slope: 0x0300,
+            tx_offset: 0,
+            rx_slope: 0x0100,
+            rx_offset: 0,
+            temp_slope: 0x0100,
+            temp_offset: -25600,
+            bias_slope: 0x0180,
+            bias_offset: 0,
+            vcc_slope: 0x0100,
+            vcc_offset: 0,
+        };
+        let mut raw = make_signed_blob(CHIP_TYPE_GN25L99, 0xd0, cal);
         raw[CAL_REG_OFFSET] = 0x0c;
         raw[CAL_REG_OFFSET + 0x38] = 0x53;
         raw[CAL_REG_OFFSET + 0x6a] = 0x21;
         raw[CAL_REG_OFFSET + 0x73] = 0x80;
-        let mut xor_sum = 0u8;
-        for (i, &b) in raw.iter().enumerate() {
-            if i != CAL_CHECKSUM_INDEX {
-                xor_sum ^= b;
-            }
-        }
-        raw[CAL_CHECKSUM_INDEX] = xor_sum;
+        sign_blob(&mut raw);
 
         let (chip_type, i2c_addr, regs) = validate_calibration_blob_full(&raw).unwrap();
+        let parsed_cal = DdmCalibration::from_blob_header(&raw).unwrap();
         assert_eq!(chip_type, CHIP_TYPE_GN25L99);
         assert_eq!(i2c_addr, 0xd0);
         assert_eq!(regs.len(), GN25L99_REG_COUNT);
+        assert_eq!(parsed_cal, cal);
 
-        let mut olt = CaneOlt::new(GnMock {
-            inner: MockCaneBus::new_ready(),
-            i2c_regs: [0; 256],
-            writes: Vec::new(),
-        });
+        let mut olt = CaneOlt::new(I2cMock::new());
         let blob = CalibrationBlob {
             source: "test-gn25l99".into(),
             raw,
             chip_type,
             i2c_addr,
             registers: regs,
+            ddm_cal: Some(parsed_cal),
             is_fallback: false,
         };
         let receipt = program_calibration(&mut olt, &blob, || Ok(())).unwrap();
@@ -696,5 +964,111 @@ mod tests {
         assert_eq!(olt.bus().i2c_regs[0x38], 0x53);
         assert_eq!(olt.bus().i2c_regs[0x6a], 0x21);
         assert_eq!(olt.bus().i2c_regs[0x73], 0x80);
+
+        // Populate GN25L99 ADC registers: 0x66=temp, 0x70=vcc, 0x6a=bias, 0x6c=tx_power.
+        olt.bus_mut().i2c_regs[0x66..0x68].copy_from_slice(&35840u16.to_be_bytes()); // 35840 - 25600 = 10240 -> 40.0 C
+        olt.bus_mut().i2c_regs[0x70..0x72].copy_from_slice(&33000u16.to_be_bytes()); // 3.3000 V
+        olt.bus_mut().i2c_regs[0x6a..0x6c].copy_from_slice(&10000u16.to_be_bytes()); // 15000 * 0.002 = 30.0 mA
+        olt.bus_mut().i2c_regs[0x6c..0x6e].copy_from_slice(&3333u16.to_be_bytes()); // ~9999 -> ~0.0 dBm
+        olt.bus_mut().reads.clear();
+
+        let ddm = read_raw_ddm(&mut olt).unwrap();
+        assert_eq!(
+            olt.bus().reads,
+            vec![0x66, 0x67, 0x70, 0x71, 0x6a, 0x6b, 0x6c, 0x6d]
+        );
+        assert_eq!(ddm.temp_raw, 35840);
+        assert_eq!(ddm.vcc_raw, 33000);
+        assert_eq!(ddm.bias_raw, 10000);
+        assert_eq!(ddm.tx_power_raw, 3333);
+
+        let (values, ev) = snapshot_ddm_evidence();
+        assert!((values[0].unwrap() - 40.0).abs() < 0.01);
+        assert!((values[1].unwrap() - 3.30).abs() < 0.001);
+        assert!((values[2].unwrap() - 30.0).abs() < 0.01);
+        assert!(values[3].unwrap().abs() < 0.01);
+        assert_eq!(ev["temperature_celsius"].reason, None);
+        assert_eq!(
+            ev["temperature_celsius"].source,
+            "GN25L99 FPGA-I2C reg 0x66/0x67"
+        );
+        assert_eq!(ev["tx_power_dbm"].source, "GN25L99 FPGA-I2C reg 0x6c/0x6d");
+    }
+
+    #[test]
+    fn tso40201_reads_chip_specific_registers_without_page_select() {
+        let mut olt = CaneOlt::new(I2cMock::new());
+        olt.bus_mut().i2c_regs[0x26..0x28].copy_from_slice(&0x1234u16.to_be_bytes());
+        olt.bus_mut().i2c_regs[0x32..0x34].copy_from_slice(&0x80e8u16.to_be_bytes());
+        olt.bus_mut().i2c_regs[0x2a..0x2c].copy_from_slice(&0x3a98u16.to_be_bytes());
+        olt.bus_mut().i2c_regs[0x2c..0x2e].copy_from_slice(&0x07d0u16.to_be_bytes());
+
+        let ddm = read_raw_ddm_for(&mut olt, CHIP_TYPE_TSO40201, 0xd0).unwrap();
+        assert!(olt.bus().writes.is_empty());
+        assert_eq!(
+            olt.bus().reads,
+            vec![0x26, 0x27, 0x32, 0x33, 0x2a, 0x2b, 0x2c, 0x2d]
+        );
+        assert_eq!(ddm.temp_raw, 0x1234);
+        assert_eq!(ddm.vcc_raw, 0x80e8);
+        assert_eq!(ddm.bias_raw, 0x3a98);
+        assert_eq!(ddm.tx_power_raw, 0x07d0);
+    }
+
+    #[test]
+    fn ddm_conversion_handles_negative_temp_non_positive_tx_and_expiry() {
+        let cal = DdmCalibration {
+            tx_slope: 0x0100,
+            tx_offset: -50,
+            rx_slope: 0,
+            rx_offset: 0,
+            temp_slope: 0x0100,
+            temp_offset: -2560, // -10.0 C offset
+            bias_slope: 0x0100,
+            bias_offset: 0,
+            vcc_slope: 0x0100,
+            vcc_offset: 0,
+        };
+        let raw = Ux3326sRawDdm {
+            temp_raw: 1280, // +5.0 - 10.0 = -5.0 C
+            vcc_raw: 32500, // 3.25 V
+            bias_raw: 0,    // 0.0 mA
+            tx_power_raw: 10, // 10 - 50 = -40 <= 0 -> None
+        };
+        let conv = convert_ddm(raw, &cal);
+        assert!((conv.temperature_celsius.unwrap() - (-5.0)).abs() < 0.01);
+        assert!((conv.vcc_voltage.unwrap() - 3.25).abs() < 0.001);
+        assert_eq!(conv.laser_bias_current_ma, Some(0.0));
+        assert_eq!(conv.tx_power_dbm, None);
+
+        let now = Instant::now();
+        let active = ActiveBosa {
+            chip_type: CHIP_TYPE_GN25L99,
+            i2c_addr: 0xd0,
+            ddm_cal: Some(cal),
+        };
+        let fresh = DdmSample {
+            at: now,
+            chip_type: CHIP_TYPE_GN25L99,
+            raw,
+        };
+        let (vals, ev) = build_ddm_evidence(active, Some(fresh), now + Duration::from_secs(3));
+        assert!(vals[0].is_some());
+        assert!(vals[3].is_none());
+        assert_eq!(ev["temperature_celsius"].age_seconds, Some(3));
+        assert!(ev["tx_power_dbm"]
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("tx_power_non_positive"));
+
+        // Sample older than DDM_SAMPLE_MAX_AGE must expire cleanly.
+        let (expired_vals, expired_ev) =
+            build_ddm_evidence(active, Some(fresh), now + DDM_SAMPLE_MAX_AGE + Duration::from_secs(1));
+        assert_eq!(expired_vals, [None, None, None, None]);
+        assert_eq!(
+            expired_ev["temperature_celsius"].reason.as_deref(),
+            Some("sample_expired")
+        );
     }
 }

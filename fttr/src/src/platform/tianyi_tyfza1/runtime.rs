@@ -564,13 +564,16 @@ fn initialize_hardware(
     );
 
     vport::prepare_ports(stopping, generation)?;
-    let _ = optical::read_raw_ddm(&mut olt);
 
     let desired_enabled = crate::optical::load_enabled()?;
     let settings = crate::optical::settings();
     let tx_on = desired_enabled && settings.downstream_tx_enabled;
     olt.set_tx_enabled(tx_on)?;
     let actual = olt.is_tx_enabled()?;
+    if actual {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = optical::read_raw_ddm(&mut olt);
     crate::controller::pon_mac::record(Ok(crate::platform::resources::PonMacReadback {
         raw: Some(u32::from(!actual)),
         tx_enabled: Some(actual),
@@ -644,6 +647,8 @@ impl OpticalBackend for RuntimeOptics<'_> {
         let result = with_olt(|olt| {
             olt.set_tx_enabled(target_tx)?;
             let actual = olt.is_tx_enabled()?;
+            thread::sleep(Duration::from_millis(20));
+            let _ = optical::read_raw_ddm(olt);
             Ok(crate::platform::resources::PonMacReadback {
                 raw: Some(u32::from(!actual)),
                 tx_enabled: Some(actual),
@@ -734,6 +739,8 @@ impl OpticalBackend for RuntimeOptics<'_> {
         let result = with_olt(|olt| {
             olt.set_tx_enabled(target)?;
             let actual = olt.is_tx_enabled()?;
+            thread::sleep(Duration::from_millis(20));
+            let _ = optical::read_raw_ddm(olt);
             Ok(crate::platform::resources::PonMacReadback {
                 raw: Some(u32::from(!actual)),
                 tx_enabled: Some(actual),
