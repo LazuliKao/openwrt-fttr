@@ -26,10 +26,18 @@ const REG_I2C_TX: u32 = 0x7d;
 const UX3326S_ADDR_WRITE: u32 = 0xd0;
 const UX3326S_ADDR_READ: u32 = 0xd1;
 
+pub const CHIP_TYPE_UX3326: u8 = 0x01;
+pub const CHIP_TYPE_GN25L99: u8 = 0x0a;
+pub const CHIP_TYPE_TSO40201: u8 = 0x14;
+
 pub const CAL_MIN_BLOB_BYTES: usize = 0x295;
 pub const CAL_REG_OFFSET: usize = 0x1c;
 pub const CAL_REG_COUNT: usize = 56;
+pub const GN25L99_REG_COUNT: usize = 128;
+pub const TSO40201_REG_COUNT: usize = 96;
 const CAL_CHECKSUM_INDEX: usize = 2;
+const CAL_CHIP_TYPE_INDEX: usize = 3;
+const CAL_I2C_ADDR_INDEX: usize = 4;
 
 const CAL_FILE_CANDIDATES: &[&str] = &[
     "/etc/rtkoltbosa_k.bin",
@@ -58,12 +66,25 @@ pub struct Ux3326sRawDdm {
 pub struct CalibrationBlob {
     pub source: String,
     pub raw: Vec<u8>,
-    pub registers: [u8; CAL_REG_COUNT],
+    pub chip_type: u8,
+    pub i2c_addr: u8,
+    pub registers: Vec<u8>,
     pub is_fallback: bool,
+}
+
+impl CalibrationBlob {
+    pub fn chip_name(&self) -> &'static str {
+        match self.chip_type {
+            CHIP_TYPE_GN25L99 => "GN25L99",
+            CHIP_TYPE_TSO40201 => "TSO40201",
+            _ => "UX3326S",
+        }
+    }
 }
 
 static APPLICATION: OnceLock<Mutex<NativeCalibrationApplication>> = OnceLock::new();
 static LAST_DDM: OnceLock<Mutex<Option<Ux3326sRawDdm>>> = OnceLock::new();
+static ACTIVE_BOSA: OnceLock<Mutex<(u8, u8)>> = OnceLock::new();
 
 fn application_state() -> &'static Mutex<NativeCalibrationApplication> {
     APPLICATION.get_or_init(|| Mutex::new(Default::default()))
@@ -73,14 +94,41 @@ fn ddm_state() -> &'static Mutex<Option<Ux3326sRawDdm>> {
     LAST_DDM.get_or_init(|| Mutex::new(None))
 }
 
-/// Validates a `rtkoltbosa_k.bin` / `bosa_olt_calibration` blob and extracts
-/// the 56-byte UX3326S register payload (`buf[0x1c..0x54]`).
-pub fn validate_calibration_blob(raw: &[u8]) -> io::Result<[u8; CAL_REG_COUNT]> {
+fn active_bosa_state() -> &'static Mutex<(u8, u8)> {
+    ACTIVE_BOSA.get_or_init(|| Mutex::new((CHIP_TYPE_UX3326, UX3326S_ADDR_WRITE as u8)))
+}
+
+pub fn active_chip_name() -> &'static str {
+    let chip_type = active_bosa_state()
+        .lock()
+        .map(|g| g.0)
+        .unwrap_or(CHIP_TYPE_UX3326);
+    match chip_type {
+        CHIP_TYPE_GN25L99 => "GN25L99",
+        CHIP_TYPE_TSO40201 => "TSO40201",
+        _ => "UX3326S",
+    }
+}
+
+fn reg_count_for_chip_type(chip_type: u8) -> usize {
+    match chip_type {
+        CHIP_TYPE_GN25L99 => GN25L99_REG_COUNT,
+        CHIP_TYPE_TSO40201 => TSO40201_REG_COUNT,
+        _ => CAL_REG_COUNT,
+    }
+}
+
+/// Validates a `rtkoltbosa_k.bin` / `bosa_olt_calibration` blob and returns
+/// `(chip_type, i2c_write_addr, register_slice)` matching stock `rtkoltbosa`:
+/// - `0x0a` (`GN25L99`): 128 registers (`0x00..=0x7f`)
+/// - `0x14` (`TSO40201`): 96 registers (`0x00..=0x5f`)
+/// - `0x01` (`UX3326`/`UX3326S`, default): 56 registers (`0x00..=0x37`)
+pub fn validate_calibration_blob_full(raw: &[u8]) -> io::Result<(u8, u8, Vec<u8>)> {
     if raw.len() < CAL_MIN_BLOB_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "UX3326S calibration blob too short ({} < {} bytes)",
+                "OLT BOSA calibration blob too short ({} < {} bytes)",
                 raw.len(),
                 CAL_MIN_BLOB_BYTES
             ),
@@ -96,13 +144,27 @@ pub fn validate_calibration_blob(raw: &[u8]) -> io::Result<[u8; CAL_REG_COUNT]> 
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "UX3326S calibration XOR checksum mismatch (got 0x{xor_sum:02x}, expected 0x{:02x})",
+                "OLT BOSA calibration XOR checksum mismatch (got 0x{xor_sum:02x}, expected 0x{:02x})",
                 raw[CAL_CHECKSUM_INDEX]
             ),
         ));
     }
+    let chip_type = raw[CAL_CHIP_TYPE_INDEX];
+    let i2c_addr = match raw[CAL_I2C_ADDR_INDEX] & 0xfe {
+        0 => UX3326S_ADDR_WRITE as u8,
+        addr => addr,
+    };
+    let count = reg_count_for_chip_type(chip_type);
+    let registers = raw[CAL_REG_OFFSET..CAL_REG_OFFSET + count].to_vec();
+    Ok((chip_type, i2c_addr, registers))
+}
+
+/// Validates a `rtkoltbosa_k.bin` / `bosa_olt_calibration` blob and extracts
+/// the first 56-byte register payload (`buf[0x1c..0x54]`).
+pub fn validate_calibration_blob(raw: &[u8]) -> io::Result<[u8; CAL_REG_COUNT]> {
+    let (_, _, full) = validate_calibration_blob_full(raw)?;
     let mut regs = [0u8; CAL_REG_COUNT];
-    regs.copy_from_slice(&raw[CAL_REG_OFFSET..CAL_REG_OFFSET + CAL_REG_COUNT]);
+    regs.copy_from_slice(&full[..CAL_REG_COUNT]);
     Ok(regs)
 }
 
@@ -110,10 +172,12 @@ pub fn load_factory_calibration() -> io::Result<CalibrationBlob> {
     // 1. Prefer the kernel DTS nvmem cell (`bosa_olt_calibration` @ ubi_factory+0x4800).
     if let Ok(dev) = CaneDevice::open() {
         if let Ok(raw) = dev.read_nvmem_calibration() {
-            if let Ok(registers) = validate_calibration_blob(&raw) {
+            if let Ok((chip_type, i2c_addr, registers)) = validate_calibration_blob_full(&raw) {
                 return Ok(CalibrationBlob {
                     source: "nvmem:bosa_olt_calibration".into(),
                     raw,
+                    chip_type,
+                    i2c_addr,
                     registers,
                     is_fallback: false,
                 });
@@ -123,10 +187,12 @@ pub fn load_factory_calibration() -> io::Result<CalibrationBlob> {
     // 2. Fall back to operator-placed calibration files.
     for path in CAL_FILE_CANDIDATES {
         if let Ok(raw) = fs::read(path) {
-            if let Ok(registers) = validate_calibration_blob(&raw) {
+            if let Ok((chip_type, i2c_addr, registers)) = validate_calibration_blob_full(&raw) {
                 return Ok(CalibrationBlob {
                     source: (*path).into(),
                     raw,
+                    chip_type,
+                    i2c_addr,
                     registers,
                     is_fallback: false,
                 });
@@ -139,7 +205,9 @@ pub fn load_factory_calibration() -> io::Result<CalibrationBlob> {
     Ok(CalibrationBlob {
         source: "builtin:ux3326s-default".into(),
         raw: registers.to_vec(),
-        registers,
+        chip_type: CHIP_TYPE_UX3326,
+        i2c_addr: UX3326S_ADDR_WRITE as u8,
+        registers: registers.to_vec(),
         is_fallback: true,
     })
 }
@@ -150,10 +218,12 @@ pub fn load_calibration_file(path: &Path, offset: u64) -> io::Result<Calibration
     file.seek(SeekFrom::Start(offset))?;
     let mut raw = Vec::new();
     file.take(CAL_MAX_BYTES_FILE as u64).read_to_end(&mut raw)?;
-    let registers = validate_calibration_blob(&raw)?;
+    let (chip_type, i2c_addr, registers) = validate_calibration_blob_full(&raw)?;
     Ok(CalibrationBlob {
         source: path.display().to_string(),
         raw,
+        chip_type,
+        i2c_addr,
         registers,
         is_fallback: false,
     })
@@ -161,12 +231,17 @@ pub fn load_calibration_file(path: &Path, offset: u64) -> io::Result<Calibration
 
 const CAL_MAX_BYTES_FILE: usize = 4096;
 
-pub fn ux3326s_write_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8, val: u8) -> io::Result<()> {
+pub fn bosa_write_reg_at<B: CaneBus>(
+    olt: &mut CaneOlt<B>,
+    i2c_write_addr: u8,
+    reg: u8,
+    val: u8,
+) -> io::Result<()> {
     if olt.read_reg(REG_I2C_ERR)? != 0 {
         olt.write_reg(REG_I2C_ERR, 1)?;
     }
     olt.write_reg(REG_I2C_BUS, 0)?;
-    olt.write_reg(REG_I2C_DEV, UX3326S_ADDR_WRITE)?;
+    olt.write_reg(REG_I2C_DEV, u32::from(i2c_write_addr & 0xfe))?;
     olt.write_reg(REG_I2C_OFF, u32::from(reg))?;
     olt.write_reg(REG_I2C_TX, u32::from(val))?;
     olt.write_reg(REG_I2C_CMD, 1)?;
@@ -184,16 +259,20 @@ pub fn ux3326s_write_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8, val: u8) -> 
         olt.bus_mut().sleep(Duration::from_micros(200));
     }
     Err(io::Error::other(format!(
-        "UX3326S I2C write reg 0x{reg:02x} error"
+        "OLT BOSA I2C (0x{i2c_write_addr:02x}) write reg 0x{reg:02x} error"
     )))
 }
 
-pub fn ux3326s_read_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8) -> io::Result<u8> {
+pub fn bosa_read_reg_at<B: CaneBus>(
+    olt: &mut CaneOlt<B>,
+    i2c_write_addr: u8,
+    reg: u8,
+) -> io::Result<u8> {
     if olt.read_reg(REG_I2C_ERR)? != 0 {
         olt.write_reg(REG_I2C_ERR, 1)?;
     }
     olt.write_reg(REG_I2C_BUS, 0)?;
-    olt.write_reg(REG_I2C_DEV, UX3326S_ADDR_READ)?;
+    olt.write_reg(REG_I2C_DEV, u32::from((i2c_write_addr & 0xfe) | 1))?;
     olt.write_reg(REG_I2C_OFF, u32::from(reg))?;
     olt.write_reg(REG_I2C_CMD, 1)?;
 
@@ -210,8 +289,24 @@ pub fn ux3326s_read_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8) -> io::Result
         olt.bus_mut().sleep(Duration::from_micros(200));
     }
     Err(io::Error::other(format!(
-        "UX3326S I2C read reg 0x{reg:02x} error"
+        "OLT BOSA I2C (0x{i2c_write_addr:02x}) read reg 0x{reg:02x} error"
     )))
+}
+
+pub fn ux3326s_write_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8, val: u8) -> io::Result<()> {
+    let addr = active_bosa_state()
+        .lock()
+        .map(|s| s.1)
+        .unwrap_or(UX3326S_ADDR_WRITE as u8);
+    bosa_write_reg_at(olt, addr, reg, val)
+}
+
+pub fn ux3326s_read_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8) -> io::Result<u8> {
+    let addr = active_bosa_state()
+        .lock()
+        .map(|s| s.1)
+        .unwrap_or(UX3326S_ADDR_WRITE as u8);
+    bosa_read_reg_at(olt, addr, reg)
 }
 
 /// Unlocks the UX3326S password registers and selects page 0.
@@ -228,15 +323,33 @@ pub fn unlock_ux3326s<B: CaneBus>(olt: &mut CaneOlt<B>) -> io::Result<()> {
     Ok(())
 }
 
-/// Programs a validated 56-byte calibration register slice into UX3326S page 0.
+/// Programs a validated calibration register slice into the OLT BOSA driver IC:
+/// - `GN25L99` (`0x0a`): direct 128-byte write (`0x00..=0x7f`), no UX3326 unlock.
+/// - `TSO40201` (`0x14`): direct 96-byte write (`0x00..=0x5f`), no UX3326 unlock.
+/// - `UX3326`/`UX3326S` (`0x01`/fallback): password unlock + page 0 + 56-byte write.
 pub fn program_calibration<B: CaneBus>(
     olt: &mut CaneOlt<B>,
     blob: &CalibrationBlob,
     mut checkpoint: impl FnMut() -> io::Result<()>,
 ) -> io::Result<NativeCalibrationApplication> {
     checkpoint()?;
-    unlock_ux3326s(olt)?;
-    ux3326s_write_reg(olt, 0x7f, 0x00)?;
+    if let Ok(mut state) = active_bosa_state().lock() {
+        *state = (blob.chip_type, blob.i2c_addr);
+    }
+
+    let needs_ux3326_unlock =
+        blob.chip_type != CHIP_TYPE_GN25L99 && blob.chip_type != CHIP_TYPE_TSO40201;
+    if needs_ux3326_unlock {
+        for &(reg, val) in &[
+            (0x7bu8, 0x66u8),
+            (0x7c, 0x99),
+            (0x7d, 0x55),
+            (0x7e, 0xaa),
+            (0x7f, 0x00),
+        ] {
+            bosa_write_reg_at(olt, blob.i2c_addr, reg, val)?;
+        }
+    }
 
     for (idx, &byte) in blob.registers.iter().enumerate() {
         checkpoint()?;
@@ -245,7 +358,7 @@ pub fn program_calibration<B: CaneBus>(
         } else {
             byte
         };
-        ux3326s_write_reg(olt, idx as u8, val)?;
+        bosa_write_reg_at(olt, blob.i2c_addr, idx as u8, val)?;
     }
     olt.bus_mut().sleep(Duration::from_millis(50));
     checkpoint()?;
@@ -260,7 +373,7 @@ pub fn program_calibration<B: CaneBus>(
                 .as_secs()
                 .min(u32::MAX as u64) as u32,
         ),
-        register_writes: CAL_REG_COUNT as u32,
+        register_writes: blob.registers.len() as u32,
         live_signature_verified: !blob.is_fallback,
         error: None,
     };
@@ -300,8 +413,8 @@ pub fn info() -> NativeCalibrationInfo {
                 CAL_REG_OFFSET as u32
             },
             size: blob.raw.len() as u32,
-            payload_bytes: CAL_REG_COUNT as u32,
-            chip_id: Some(0x26),
+            payload_bytes: blob.registers.len() as u32,
+            chip_id: Some(blob.chip_type),
             sha256: Some(format!("{:x}", Sha256::digest(&blob.raw))),
             valid: true,
             error: None,
@@ -333,10 +446,16 @@ pub fn info() -> NativeCalibrationInfo {
 }
 
 pub fn read_raw_ddm<B: CaneBus>(olt: &mut CaneOlt<B>) -> io::Result<Ux3326sRawDdm> {
-    ux3326s_write_reg(olt, 0x7f, 0x00)?;
+    let (chip_type, i2c_addr) = active_bosa_state()
+        .lock()
+        .map(|s| *s)
+        .unwrap_or((CHIP_TYPE_UX3326, UX3326S_ADDR_WRITE as u8));
+    if chip_type != CHIP_TYPE_GN25L99 && chip_type != CHIP_TYPE_TSO40201 {
+        bosa_write_reg_at(olt, i2c_addr, 0x7f, 0x00)?;
+    }
     let read_u16 = |olt: &mut CaneOlt<B>, hi_reg: u8, lo_reg: u8| -> io::Result<u16> {
-        let hi = ux3326s_read_reg(olt, hi_reg)?;
-        let lo = ux3326s_read_reg(olt, lo_reg)?;
+        let hi = bosa_read_reg_at(olt, i2c_addr, hi_reg)?;
+        let lo = bosa_read_reg_at(olt, i2c_addr, lo_reg)?;
         Ok(u16::from_be_bytes([hi, lo]))
     };
     let ddm = Ux3326sRawDdm {
@@ -353,6 +472,7 @@ pub fn read_raw_ddm<B: CaneBus>(olt: &mut CaneOlt<B>) -> io::Result<Ux3326sRawDd
 
 pub fn snapshot_ddm_evidence() -> ([Option<f32>; 4], BTreeMap<String, MeasurementEvidence>) {
     let raw = ddm_state().lock().ok().and_then(|g| *g);
+    let source = format!("{} FPGA-I2C", active_chip_name());
     let mut evidence = BTreeMap::new();
     // Report raw ADC evidence honestly without fabricating uncalibrated floats.
     match raw {
@@ -360,7 +480,7 @@ pub fn snapshot_ddm_evidence() -> ([Option<f32>; 4], BTreeMap<String, Measuremen
             evidence.insert(
                 "temperature_celsius".into(),
                 MeasurementEvidence::unavailable(
-                    "UX3326S FPGA-I2C",
+                    &source,
                     "C",
                     format!("uncalibrated_adc_raw=0x{:04x}", ddm.temp_raw),
                 ),
@@ -368,7 +488,7 @@ pub fn snapshot_ddm_evidence() -> ([Option<f32>; 4], BTreeMap<String, Measuremen
             evidence.insert(
                 "vcc_voltage".into(),
                 MeasurementEvidence::unavailable(
-                    "UX3326S FPGA-I2C",
+                    &source,
                     "V",
                     format!("uncalibrated_adc_raw=0x{:04x}", ddm.vcc_raw),
                 ),
@@ -376,7 +496,7 @@ pub fn snapshot_ddm_evidence() -> ([Option<f32>; 4], BTreeMap<String, Measuremen
             evidence.insert(
                 "laser_bias_current_ma".into(),
                 MeasurementEvidence::unavailable(
-                    "UX3326S FPGA-I2C",
+                    &source,
                     "mA",
                     format!("uncalibrated_adc_raw=0x{:04x}", ddm.bias_raw),
                 ),
@@ -384,7 +504,7 @@ pub fn snapshot_ddm_evidence() -> ([Option<f32>; 4], BTreeMap<String, Measuremen
             evidence.insert(
                 "tx_power_dbm".into(),
                 MeasurementEvidence::unavailable(
-                    "UX3326S FPGA-I2C",
+                    &source,
                     "dBm",
                     format!("uncalibrated_adc_raw=0x{:04x}", ddm.tx_power_raw),
                 ),
@@ -400,7 +520,7 @@ pub fn snapshot_ddm_evidence() -> ([Option<f32>; 4], BTreeMap<String, Measuremen
                 evidence.insert(
                     field.into(),
                     MeasurementEvidence::unavailable(
-                        "UX3326S FPGA-I2C",
+                        &source,
                         unit,
                         "transceiver_sample_pending",
                     ),
@@ -478,7 +598,9 @@ mod tests {
         let blob = CalibrationBlob {
             source: "test".into(),
             raw: UX3326S_DEFAULT_CAL.to_vec(),
-            registers: UX3326S_DEFAULT_CAL,
+            chip_type: CHIP_TYPE_UX3326,
+            i2c_addr: UX3326S_ADDR_WRITE as u8,
+            registers: UX3326S_DEFAULT_CAL.to_vec(),
             is_fallback: true,
         };
         let receipt = program_calibration(&mut olt, &blob, || Ok(())).unwrap();
@@ -494,5 +616,85 @@ mod tests {
         assert_eq!(ddm.temp_raw, 0x0299);
         assert_eq!(ddm.tx_power_raw, 0x0372);
         assert_eq!(ddm.vcc_raw, 0x4020);
+    }
+
+    #[test]
+    fn gn25l99_calibration_writes_full_128_bytes_without_ux3326_unlock() {
+        struct GnMock {
+            inner: MockCaneBus,
+            i2c_regs: [u8; 256],
+            writes: Vec<(u8, u8)>,
+        }
+        impl CaneBus for GnMock {
+            fn read_reg(&mut self, addr: u32) -> io::Result<u32> {
+                if addr == REG_I2C_CMD || addr == REG_I2C_ERR {
+                    return Ok(0);
+                }
+                if addr == REG_I2C_RX {
+                    let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as usize;
+                    return Ok(u32::from(self.i2c_regs[off]));
+                }
+                self.inner.read_reg(addr)
+            }
+            fn write_reg(&mut self, addr: u32, val: u32) -> io::Result<()> {
+                self.inner.write_reg(addr, val)?;
+                if addr == REG_I2C_CMD
+                    && val == 1
+                    && self.inner.read_reg(REG_I2C_DEV)? == UX3326S_ADDR_WRITE
+                {
+                    let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as u8;
+                    let data = (self.inner.read_reg(REG_I2C_TX)? & 0xff) as u8;
+                    self.i2c_regs[off as usize] = data;
+                    self.writes.push((off, data));
+                }
+                Ok(())
+            }
+            fn reset_pulse(&mut self, low_ms: u32, settle_ms: u32) -> io::Result<()> {
+                self.inner.reset_pulse(low_ms, settle_ms)
+            }
+            fn sleep(&mut self, _: Duration) {}
+        }
+
+        let mut raw = vec![0u8; CAL_MIN_BLOB_BYTES];
+        raw[CAL_CHIP_TYPE_INDEX] = CHIP_TYPE_GN25L99;
+        raw[CAL_I2C_ADDR_INDEX] = 0xd0;
+        raw[CAL_REG_OFFSET] = 0x0c;
+        raw[CAL_REG_OFFSET + 0x38] = 0x53;
+        raw[CAL_REG_OFFSET + 0x6a] = 0x21;
+        raw[CAL_REG_OFFSET + 0x73] = 0x80;
+        let mut xor_sum = 0u8;
+        for (i, &b) in raw.iter().enumerate() {
+            if i != CAL_CHECKSUM_INDEX {
+                xor_sum ^= b;
+            }
+        }
+        raw[CAL_CHECKSUM_INDEX] = xor_sum;
+
+        let (chip_type, i2c_addr, regs) = validate_calibration_blob_full(&raw).unwrap();
+        assert_eq!(chip_type, CHIP_TYPE_GN25L99);
+        assert_eq!(i2c_addr, 0xd0);
+        assert_eq!(regs.len(), GN25L99_REG_COUNT);
+
+        let mut olt = CaneOlt::new(GnMock {
+            inner: MockCaneBus::new_ready(),
+            i2c_regs: [0; 256],
+            writes: Vec::new(),
+        });
+        let blob = CalibrationBlob {
+            source: "test-gn25l99".into(),
+            raw,
+            chip_type,
+            i2c_addr,
+            registers: regs,
+            is_fallback: false,
+        };
+        let receipt = program_calibration(&mut olt, &blob, || Ok(())).unwrap();
+        assert_eq!(receipt.register_writes, 128);
+        // Must NOT have sent UX3326 unlock password bytes to 0x7b..0x7e.
+        assert!(!olt.bus().writes.iter().any(|&(r, v)| r == 0x7b && v == 0x66));
+        assert_eq!(olt.bus().i2c_regs[0x00], 0x0c);
+        assert_eq!(olt.bus().i2c_regs[0x38], 0x53);
+        assert_eq!(olt.bus().i2c_regs[0x6a], 0x21);
+        assert_eq!(olt.bus().i2c_regs[0x73], 0x80);
     }
 }

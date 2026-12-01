@@ -1,10 +1,10 @@
 //! Tianyi TYFZA1 Cane 2.5G FPGA & UX3326S hardware diagnostics.
 use super::{
     fpga::{
-        self, CaneBus, CaneDevice, CaneOlt, EXPECTED_VERSION, REG_DS_GEM_BASE, REG_GPON_CTRL,
-        REG_LED_CTRL, REG_MODE, REG_OMCI_MODE, REG_PLOAM_RX_PTR, REG_SLOT_DBA_BASE,
-        REG_SLOT_STATE_BASE, REG_TX_DISABLE, REG_US_GEM_BASE, REG_VERSION, REG_XGMAC_CTRL,
-        STATUS_DONE,
+        is_pango_gen1_version, is_valid_version, CaneBus, CaneDevice, CaneOlt, REG_DS_GEM_BASE,
+        REG_FPGA_DEVICE, REG_GPON_CTRL, REG_LED_CTRL, REG_MODE, REG_OMCI_MODE, REG_PANGO_DBA_BASE,
+        REG_PLOAM_RX_PTR, REG_SLOT_DBA_BASE, REG_SLOT_STATE_BASE, REG_TX_DISABLE, REG_US_GEM_BASE,
+        REG_VERSION, REG_XGMAC_CTRL, STATUS_DONE,
     },
     optical,
 };
@@ -62,11 +62,11 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
     fn load_bitstream(&self, path: &Path) -> io::Result<()> {
         let mut dev = CaneDevice::open()?;
         let end = dev.load_bitstream_path(path, true)?;
-        if end.fpga_version != EXPECTED_VERSION {
+        if !is_valid_version(end.fpga_version) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Cane FPGA loaded {} bytes but read version 0x{:08x} (expected 0x{EXPECTED_VERSION:08x})",
+                    "Cane FPGA loaded {} bytes but read invalid version 0x{:08x}",
                     end.bytes_loaded, end.fpga_version
                 ),
             ));
@@ -76,7 +76,7 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
 
     fn firmware_status(&self) -> String {
         match CaneDevice::open().and_then(|dev| dev.status()) {
-            Ok(st) if (st.flags & STATUS_DONE) != 0 && st.fpga_version == EXPECTED_VERSION => {
+            Ok(st) if (st.flags & STATUS_DONE) != 0 && is_valid_version(st.fpga_version) => {
                 format!("ready (0x{:08x})", st.fpga_version)
             }
             Ok(st) if (st.flags & STATUS_DONE) != 0 => {
@@ -160,7 +160,7 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
         olt.set_tx_enabled(false)?;
         let _receipt = optical::program_calibration(&mut olt, &blob, || Ok(()))?;
         Ok(BosaCalibrationEvidence {
-            chip_id: 0x26,
+            chip_id: blob.chip_type,
             page: 0,
             table_bytes: blob.raw.len(),
         })
@@ -183,30 +183,45 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
     let mut raw_registers = BTreeMap::new();
     let global_regs = [
         ("fpga_version", REG_VERSION),
+        ("fpga_device", REG_FPGA_DEVICE),
         ("fpga_mode", REG_MODE),
         ("tx_disable", REG_TX_DISABLE),
+        ("auth_status", 0x0000_005e),
         ("led_ctrl", REG_LED_CTRL),
         ("xgmac_ctrl", REG_XGMAC_CTRL),
         ("omci_mode", REG_OMCI_MODE),
         ("gpon_ctrl", REG_GPON_CTRL),
         ("ploam_rx_ptr", REG_PLOAM_RX_PTR),
+        ("wtg_serdes_sts", 0x00c0_8008),
         ("pon_serdes_sts", 0x00c0_c5c0),
     ];
     for (name, addr) in global_regs {
         raw_registers.insert(name.into(), olt.read_reg(addr)?);
     }
+    let version = *raw_registers.get("fpga_version").unwrap_or(&0);
+    let pango_gen1 = is_pango_gen1_version(version);
+    let generation = if pango_gen1 {
+        super::fpga::FpgaGeneration::PangoGen1
+    } else {
+        super::fpga::FpgaGeneration::CaneGen2
+    };
 
     let mut counters = BTreeMap::new();
     let mut counter_descriptors = Vec::new();
     let mut onus = Vec::with_capacity(slots.len());
 
     for slot in slots {
-        let st_base = REG_SLOT_STATE_BASE + u32::from(slot) * 4;
+        let hw_slot = super::fpga::hw_slot_for(generation, slot);
+        let st_base = REG_SLOT_STATE_BASE + u32::from(hw_slot) * 4;
         let up_st = olt.read_reg(st_base + 3)?;
         let eqd = olt.read_reg(st_base + 2)?;
-        let dba_base = REG_SLOT_DBA_BASE + (u32::from(slot) << 5);
-        let mgmt_raw = olt.read_reg(dba_base)?;
-        let biz_raw = olt.read_reg(dba_base + 4)?;
+        let (mgmt_raw, biz_raw) = if pango_gen1 {
+            let dba_base = REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2;
+            (olt.read_reg(dba_base)?, olt.read_reg(dba_base + 1)?)
+        } else {
+            let dba_base = REG_SLOT_DBA_BASE + (u32::from(hw_slot) << 5);
+            (olt.read_reg(dba_base)?, olt.read_reg(dba_base + 4)?)
+        };
         let (ds_gem, us_gem) = olt.read_slot_gem_diag(slot)?;
 
         let ds_key = format!("slot_{slot:02}_ds_gem");
@@ -217,7 +232,7 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
             key: ds_key,
             label: format!("Slot {slot} DS GEM"),
             group: "gem".into(),
-            address: format!("0x{:05x}", REG_DS_GEM_BASE + u32::from(slot)),
+            address: format!("0x{:05x}", REG_DS_GEM_BASE + u32::from(hw_slot)),
             width_bits: 32,
             scope: format!("slot:{slot}"),
         });
@@ -225,7 +240,7 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
             key: us_key,
             label: format!("Slot {slot} US GEM"),
             group: "gem".into(),
-            address: format!("0x{:05x}", REG_US_GEM_BASE + u32::from(slot)),
+            address: format!("0x{:05x}", REG_US_GEM_BASE + u32::from(hw_slot)),
             width_bits: 32,
             scope: format!("slot:{slot}"),
         });
@@ -264,7 +279,7 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
         read_duration_us: started.elapsed().as_micros() as u64,
         started_monotonic_ms: None,
         daemon_instance: None,
-        hardware_epoch: Some(format!("0x{:08x}", fpga::EXPECTED_VERSION)),
+        hardware_epoch: Some(format!("0x{version:08x}")),
         main_bandwidth_raw: gpon_ctrl,
         main_bandwidth_enabled: (gpon_ctrl & 0x4) != 0,
         onus,

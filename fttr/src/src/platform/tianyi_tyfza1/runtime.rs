@@ -1,7 +1,7 @@
 //! Tianyi TYFZA1 hardware owner, Cane 2.5G FPGA lifecycle, and 16-slot OLT poller.
 use super::{
     diagnostics,
-    fpga::{CaneDevice, CaneOlt, EXPECTED_VERSION, MAX_SLOTS, STATUS_DONE},
+    fpga::{is_valid_version, CaneDevice, CaneOlt, MAX_SLOTS, STATUS_DONE},
     omci::{OmciHub, OmciQueues},
     optical, vport, RESOURCES,
 };
@@ -239,10 +239,10 @@ pub(super) fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Resul
 }
 
 /// Attempts to locate and stream the Cane FPGA bitstream if the FPGA is not
-/// already loaded with `EXPECTED_VERSION`.
+/// already loaded with a valid Cane version.
 fn ensure_bitstream_loaded(dev: &mut CaneDevice) -> io::Result<()> {
     let st = dev.status()?;
-    if (st.flags & STATUS_DONE) != 0 && st.fpga_version == EXPECTED_VERSION {
+    if (st.flags & STATUS_DONE) != 0 && is_valid_version(st.fpga_version) {
         println!(
             "[+] Cane FPGA already loaded (version 0x{:08x}); skipping SPI bitstream upload.",
             st.fpga_version
@@ -254,7 +254,7 @@ fn ensure_bitstream_loaded(dev: &mut CaneDevice) -> io::Result<()> {
         if Path::new(candidate).is_file() {
             println!("[*] Loading Cane FPGA bitstream from {candidate}...");
             let end = dev.load_bitstream_path(Path::new(candidate), false)?;
-            if end.fpga_version == EXPECTED_VERSION {
+            if is_valid_version(end.fpga_version) {
                 println!(
                     "[+] Cane FPGA loaded {} bytes from {candidate} (version 0x{:08x}).",
                     end.bytes_loaded, end.fpga_version
@@ -264,7 +264,7 @@ fn ensure_bitstream_loaded(dev: &mut CaneDevice) -> io::Result<()> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Cane FPGA version mismatch after loading {candidate}: 0x{:08x}",
+                    "Cane FPGA version invalid after loading {candidate}: 0x{:08x}",
                     end.fpga_version
                 ),
             ));
@@ -272,25 +272,52 @@ fn ensure_bitstream_loaded(dev: &mut CaneDevice) -> io::Result<()> {
     }
 
     // Fall back to factory UBI volume (`ubi0_*` named "factory", offset 0x10000).
+    // Stock Tianyi TYFZA1 stores either a SquashFS 4.0 + XZ image (`hsqs`) containing
+    // `top.bin` or a raw bitstream starting at `FACTORY_FPGA_OFFSET`.
     if let Some(ubi_path) = find_ubi_volume_by_name("factory") {
         let mut file = fs::File::open(&ubi_path)?;
         file.seek(SeekFrom::Start(FACTORY_FPGA_OFFSET))?;
-        let mut probe = [0u8; 16];
-        if file.read_exact(&mut probe).is_ok() && probe.iter().any(|&b| b != 0xff && b != 0x00) {
-            file.seek(SeekFrom::Start(FACTORY_FPGA_OFFSET))?;
-            println!(
-                "[*] Loading Cane FPGA bitstream from {} (+0x{:x})...",
-                ubi_path.display(),
-                FACTORY_FPGA_OFFSET
-            );
-            let mut limited = file.take(FACTORY_FPGA_MAX_BYTES);
-            let end = dev.load_bitstream_from_reader(&mut limited, false)?;
-            if end.fpga_version == EXPECTED_VERSION {
+        let mut superblock = [0u8; 96];
+        if file.read_exact(&mut superblock).is_ok() {
+            if let Some(sq_bytes) = parse_squashfs_image_bytes(&superblock) {
                 println!(
-                    "[+] Cane FPGA loaded {} bytes from factory UBI (version 0x{:08x}).",
-                    end.bytes_loaded, end.fpga_version
+                    "[*] Extracting Cane FPGA bitstream (top.bin) from SquashFS at {} (+0x{:x}, {} bytes)...",
+                    ubi_path.display(),
+                    FACTORY_FPGA_OFFSET,
+                    sq_bytes
                 );
-                return Ok(());
+                let end = load_bitstream_from_factory_squashfs(dev, &mut file, &superblock, sq_bytes)?;
+                if is_valid_version(end.fpga_version) {
+                    println!(
+                        "[+] Cane FPGA loaded {} bytes from factory SquashFS (version 0x{:08x}).",
+                        end.bytes_loaded, end.fpga_version
+                    );
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Cane FPGA version invalid after loading factory SquashFS: 0x{:08x}",
+                        end.fpga_version
+                    ),
+                ));
+            }
+            if superblock[..16].iter().any(|&b| b != 0xff && b != 0x00) {
+                file.seek(SeekFrom::Start(FACTORY_FPGA_OFFSET))?;
+                println!(
+                    "[*] Loading raw Cane FPGA bitstream from {} (+0x{:x})...",
+                    ubi_path.display(),
+                    FACTORY_FPGA_OFFSET
+                );
+                let mut limited = file.take(FACTORY_FPGA_MAX_BYTES);
+                let end = dev.load_bitstream_from_reader(&mut limited, false)?;
+                if is_valid_version(end.fpga_version) {
+                    println!(
+                        "[+] Cane FPGA loaded {} bytes from factory UBI (version 0x{:08x}).",
+                        end.bytes_loaded, end.fpga_version
+                    );
+                    return Ok(());
+                }
             }
         }
     }
@@ -302,6 +329,75 @@ fn ensure_bitstream_loaded(dev: &mut CaneDevice) -> io::Result<()> {
             st.flags, st.fpga_version
         ),
     ))
+}
+
+fn parse_squashfs_image_bytes(superblock: &[u8; 96]) -> Option<u64> {
+    if &superblock[..4] != b"hsqs" {
+        return None;
+    }
+    let bytes_used = u64::from_le_bytes(superblock[40..48].try_into().ok()?);
+    if !(96..=FACTORY_FPGA_MAX_BYTES).contains(&bytes_used) {
+        return None;
+    }
+    // SquashFS 4.0 images are padded to a 4096-byte boundary.
+    let padded = (bytes_used + 4095) & !4095;
+    Some(padded.min(FACTORY_FPGA_MAX_BYTES))
+}
+
+fn load_bitstream_from_factory_squashfs(
+    dev: &mut CaneDevice,
+    ubi_file: &mut fs::File,
+    superblock: &[u8; 96],
+    sq_bytes: u64,
+) -> io::Result<super::fpga::CaneFpgaLoadEnd> {
+    use std::process::{Command, Stdio};
+
+    let tmp_sqsh = Path::new("/tmp/.fttr-cane-factory.sqsh");
+    let _ = fs::remove_file(tmp_sqsh);
+
+    {
+        let mut out = fs::File::create(tmp_sqsh)?;
+        out.write_all(superblock)?;
+        let mut remaining = ubi_file.take(sq_bytes.saturating_sub(superblock.len() as u64));
+        io::copy(&mut remaining, &mut out)?;
+        out.flush()?;
+    }
+
+    let result = (|| -> io::Result<super::fpga::CaneFpgaLoadEnd> {
+        let mut child = Command::new("sqfscat")
+            .args(["-da", "4", "-fr", "4"])
+            .arg(tmp_sqsh)
+            .arg("top.bin")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .or_else(|_| {
+                Command::new("/usr/sbin/sqfscat")
+                    .args(["-da", "4", "-fr", "4"])
+                    .arg(tmp_sqsh)
+                    .arg("top.bin")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+            })?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("sqfscat stdout pipe unavailable"))?;
+        let load_res = dev.load_bitstream_from_reader(&mut stdout, false);
+        let status = child.wait()?;
+        let end = load_res?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "sqfscat failed extracting top.bin (status {status})"
+            )));
+        }
+        Ok(end)
+    })();
+
+    let _ = fs::remove_file(tmp_sqsh);
+    result
 }
 
 fn find_ubi_volume_by_name(target: &str) -> Option<std::path::PathBuf> {
@@ -337,6 +433,31 @@ fn calibration_checkpoint(stopping: &AtomicBool, deadline: Instant) -> io::Resul
     }
 }
 
+const SOC_P6_FPGA_MODE_SYSFS: &str = "/sys/devices/platform/soc/4f550d000.phy/p6_fpga_mode";
+
+fn configure_soc_p6_serdes_mode(generation: super::fpga::FpgaGeneration) -> bool {
+    let mode = match generation {
+        super::fpga::FpgaGeneration::PangoGen1 => "pango",
+        super::fpga::FpgaGeneration::CaneGen2 => "cane",
+    };
+    if Path::new(SOC_P6_FPGA_MODE_SYSFS).exists() {
+        let already_set = fs::read_to_string(SOC_P6_FPGA_MODE_SYSFS)
+            .is_ok_and(|cur| cur.trim() == mode);
+        if already_set {
+            println!("[+] SoC Port 6 SerDes FPGA mode already set: {mode}.");
+            return false;
+        }
+        match fs::write(SOC_P6_FPGA_MODE_SYSFS, format!("{mode}\n")) {
+            Ok(()) => {
+                println!("[+] Configured SoC Port 6 SerDes FPGA mode: {mode}.");
+                return true;
+            }
+            Err(err) => eprintln!("[!] Failed to set {SOC_P6_FPGA_MODE_SYSFS}={mode}: {err}"),
+        }
+    }
+    false
+}
+
 fn initialize_hardware(
     pon_engine: &Mutex<PonEngine>,
     stopping: &AtomicBool,
@@ -367,32 +488,82 @@ fn initialize_hardware(
     ensure_bitstream_loaded(&mut dev)?;
 
     let mut olt = CaneOlt::new(dev);
-    let auth = olt.authenticate_and_pre_reset()?;
+    let loaded_key = super::fpga::load_fpga_ciphertext();
+    let (key_words, key_src) = match loaded_key {
+        Some((words, src)) => (Some(words), src),
+        None => (None, "default".to_string()),
+    };
+    let auth = olt.authenticate_and_pre_reset_with_key(key_words, &key_src)?;
+    let generation = if auth.pango_gen1 {
+        super::fpga::FpgaGeneration::PangoGen1
+    } else {
+        super::fpga::FpgaGeneration::CaneGen2
+    };
+    super::fpga::set_active_generation(generation);
+    if let Ok(mut engine) = pon_engine.lock() {
+        engine.resources = super::active_resources();
+    }
+    let fpga_label = if auth.pango_gen1 {
+        match auth.fpga_device {
+            0 => "XILINX A7",
+            1 => "PANGO P2GL",
+            _ => "Gen1 FPGA",
+        }
+    } else {
+        "Cane Gen2"
+    };
     println!(
-        "[+] Cane FPGA authenticated (status=0x{:08x}, digest={:08x?}).",
-        auth.status, auth.digest
+        "[+] {fpga_label} FPGA authenticated (ver=0x{:08x}, key={}, auth_alarm={}, chip_id={:08x?}).",
+        auth.version,
+        auth.ciphertext_source,
+        auth.status & 1,
+        auth.digest
     );
+    if (auth.status & 1) != 0 {
+        eprintln!(
+            "[!] FPGA auth_alarm=1 (CipherAuth:FAIL) on 0x{:08x}; this board requires its per-device HW_OLTFPGA_CIPHERTEXT (from stock ubi_Config/config_hs.xml) in /etc/fttr/fpga_ciphertext or UCI fttr.optical.fpga_ciphertext.",
+            auth.version
+        );
+    }
 
-    // Take native Port 6 `fttr0` down during Cane WTG SerDes reconfiguration so
-    // bringing `fttr0` back up triggers the kernel Port 6 SerDes + XGE6 MAC resync.
-    vport::bring_nni_down()?;
-    olt.init_wtg_serdes()?;
-    let pon_sts = olt.init_olt_pon_serdes()?;
-    println!("[+] Cane FPGA WTG & OLT PON SerDes locked (status=0x{pon_sts:08x}).");
+    // Synchronize the SoC Port 6 SerDes mode with the loaded FPGA generation.
+    // On Cane Gen2 (or when switching Port 6 SerDes mode), take `fttr0` down
+    // before reconfiguring so `bring_nni_up()` triggers a kernel Port 6 SerDes
+    // + XGE6 MAC resync. On Pango Gen1 when `fttr0` is already UP in `pango`
+    // mode, avoid needlessly bouncing the HSGMII link during daemon restarts.
+    let nni_already_up = fs::read_to_string(format!("/sys/class/net/{}/carrier", vport::NNI_IFACE))
+        .is_ok_and(|val| val.trim() == "1");
+    let mode_changed = configure_soc_p6_serdes_mode(generation);
+    if !auth.pango_gen1 || mode_changed || !nni_already_up {
+        vport::bring_nni_down()?;
+        if !auth.pango_gen1 {
+            let wtg_locked = olt.init_wtg_serdes()?;
+            let (pon_sts, pon_locked) = olt.init_olt_pon_serdes()?;
+            if wtg_locked && pon_locked {
+                println!("[+] Cane FPGA WTG & OLT PON SerDes locked (status=0x{pon_sts:08x}).");
+            } else {
+                eprintln!(
+                    "[!] Cane FPGA SerDes APB poll incomplete (wtg_locked={wtg_locked}, pon_locked={pon_locked}, status=0x{pon_sts:08x}); continuing with bitstream-managed SerDes."
+                );
+            }
+        }
+    }
 
     vport::bring_nni_up(stopping)?;
     olt.init_gpon_mac_and_omci(false)?;
 
-    let cal_deadline = Instant::now() + Duration::from_secs(5);
-    let cal_receipt = optical::apply_factory(&mut olt, || {
+    let cal_deadline = Instant::now() + Duration::from_secs(60);
+    let cal_blob = optical::load_factory_calibration()?;
+    let chip_name = cal_blob.chip_name();
+    let cal_receipt = optical::program_calibration(&mut olt, &cal_blob, || {
         calibration_checkpoint(stopping, cal_deadline)
     })?;
     println!(
-        "[+] UX3326S OLT optical calibration applied ({} writes, verified={}).",
-        cal_receipt.register_writes, cal_receipt.live_signature_verified
+        "[+] {chip_name} OLT optical calibration applied from {} ({} writes, verified={}).",
+        cal_blob.source, cal_receipt.register_writes, cal_receipt.live_signature_verified
     );
 
-    vport::prepare_ports(stopping)?;
+    vport::prepare_ports(stopping, generation)?;
     let _ = optical::read_raw_ddm(&mut olt);
 
     let desired_enabled = crate::optical::load_enabled()?;
@@ -414,7 +585,11 @@ fn initialize_hardware(
             .map_err(|_| io::Error::other("TYFZA1 OLT mutex poisoned"))?;
         *slot = Some(olt);
     }
-    let hub = OmciHub::start(vport::NNI_IFACE, runtime_state().omci_queues.clone())?;
+    let hub = OmciHub::start(
+        vport::NNI_IFACE,
+        runtime_state().omci_queues.clone(),
+        generation,
+    )?;
     {
         let mut slot = runtime_state()
             .omci
@@ -443,7 +618,7 @@ impl OpticalBackend for RuntimeOptics<'_> {
     }
 
     fn apply_calibration(&mut self) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         with_olt(|olt| {
             optical::apply_factory(olt, || calibration_checkpoint(self.stopping, deadline))
                 .map(|_| ())
@@ -773,8 +948,13 @@ fn data_path(
     inventory: Option<fttr_api::OnuOmciInventory>,
     sample: Option<&StatusSample>,
 ) -> DataPathStatus {
-    let iface = RESOURCES.interface(id).unwrap_or("unmapped").to_string();
-    let res = RESOURCES.onu(id).ok();
+    let resources = super::active_resources();
+    let iface = resources.interface(id).unwrap_or("unmapped").to_string();
+    let res = resources.onu(id).ok();
+    let vlan_id = match super::fpga::active_generation() {
+        super::fpga::FpgaGeneration::PangoGen1 => Some(vport::pango_vid(id)),
+        super::fpga::FpgaGeneration::CaneGen2 => Some(vport::INNER_CTAG_VID),
+    };
     let port = sample
         .and_then(|s| s.ports.get(&id))
         .filter(|p| p.serial == serial);
@@ -794,7 +974,7 @@ fn data_path(
     DataPathStatus {
         interface: iface,
         gem_ports: res.map(|r| vec![r.gem_id]),
-        vlan_id: Some(vport::INNER_CTAG_VID),
+        vlan_id,
         onu_inventory: inventory,
         tx_bytes: port.and_then(|p| p.tx),
         rx_bytes: port.and_then(|p| p.rx),
@@ -878,12 +1058,19 @@ pub(crate) fn status_snapshot(
         crate::platform::status::Hardware {
             downstream: network::status(),
             supports_pinning: false,
-            ranging_source: |_| "Cane 2.5G FPGA hardware auto-ranging EqD".into(),
+            ranging_source: |_| match super::fpga::active_generation() {
+                super::fpga::FpgaGeneration::PangoGen1 => {
+                    "Pango P2GL 2.5G FPGA hardware auto-ranging EqD".into()
+                }
+                super::fpga::FpgaGeneration::CaneGen2 => {
+                    "Cane 2.5G FPGA hardware auto-ranging EqD".into()
+                }
+            },
             has_pon_mac_fec: false,
             onu_us_fec: BTreeMap::new(),
             data_path: &|id, serial, inventory| data_path(id, serial, inventory, sample),
             fpga_status: if ready {
-                format!("ready (0x{EXPECTED_VERSION:08x})")
+                "ready".into()
             } else {
                 "not_ready".into()
             },
@@ -891,7 +1078,7 @@ pub(crate) fn status_snapshot(
             optical_transceiver: OpticalTransceiverStatus {
                 calibration_sha256: calibration.sha256,
                 calibration_applied: calibration.applied,
-                model: "UX3326S".into(),
+                model: optical::active_chip_name().into(),
                 wavelength_tx_nm: 1490,
                 wavelength_rx_nm: 1310,
                 phy_rate_downlink_gbps: 2.488,

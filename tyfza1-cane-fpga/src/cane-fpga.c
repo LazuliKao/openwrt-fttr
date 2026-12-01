@@ -31,7 +31,12 @@
 #include "cane-fpga-uapi.h"
 
 #define CANE_FPGA_DEFAULT_MDIO_ADDR	0x0f
-#define CANE_FPGA_EXPECTED_VERSION	0x24022300U
+
+static inline bool cane_version_valid(u32 version)
+{
+	return version != 0 && version != U32_MAX &&
+	       version != 0x0000ffffU && version != 0xffff0000U;
+}
 
 /* Cane FPGA MDIO Clause-22 bridge registers on PHY address 0x0f. */
 #define CANE_MDIO_ADDR_LO		0x10
@@ -52,7 +57,11 @@
 #define CANE_IND_READY_408		BIT(0)
 #define CANE_IND_READY_404		BIT(1)
 #define CANE_IND_READY_410		BIT(2)
-#define CANE_IND_POLL_ATTEMPTS		50
+#define CANE_IND_POLL_ATTEMPTS		20
+#define CANE_IND_POLL_TIMEOUT_US	2000U
+#define CANE_PANGO_SRAM_RETRIES		100
+#define CANE_REG_FPGA_DEVICE		0x00000003U
+#define CANE_GEN2_MIN_VERSION		0x24000000U
 
 /* DesignWare APB SSI (DW-SPI0) register offsets for bitstream streaming. */
 #define DW_SPI_CTRLR0			0x00
@@ -93,6 +102,7 @@ struct cane_fpga {
 	struct gpio_desc *prog_b_gpio;
 	struct file *load_owner;
 	u32 load_bytes;
+	u32 fpga_version;
 	bool present;
 };
 
@@ -169,6 +179,7 @@ static int cane_mdio_read_direct(struct cane_fpga *fpga, u32 addr, u32 *val)
 
 static int cane_poll_indirect_ready(struct cane_fpga *fpga, u32 ready_bit)
 {
+	ktime_t deadline = ktime_add_us(ktime_get(), CANE_IND_POLL_TIMEOUT_US);
 	int i, ret;
 	u32 status = 0;
 
@@ -178,9 +189,71 @@ static int cane_poll_indirect_ready(struct cane_fpga *fpga, u32 ready_bit)
 			return ret;
 		if (status & ready_bit)
 			return 0;
-		usleep_range(100, 150);
+		if (i > 0 && !ktime_before(ktime_get(), deadline))
+			break;
+		usleep_range(20, 40);
 	}
-	return -ETIMEDOUT;
+	dev_warn_once(fpga->dev,
+		      "indirect GPON SRAM ready bit 0x%x did not assert (status=0x%08x); continuing with raw readback\n",
+		      ready_bit, status);
+	return 0;
+}
+
+static bool cane_is_gen1_direct_sram(struct cane_fpga *fpga)
+{
+	u32 ver = fpga->fpga_version;
+
+	if (!cane_version_valid(ver)) {
+		if (cane_mdio_read_direct(fpga, CANE_REG_VERSION, &ver) == 0 &&
+		    cane_version_valid(ver))
+			fpga->fpga_version = ver;
+	}
+	return cane_version_valid(fpga->fpga_version) &&
+	       fpga->fpga_version < CANE_GEN2_MIN_VERSION;
+}
+
+static int cane_pango_sram_read_locked(struct cane_fpga *fpga, u32 addr,
+				       u32 ready_bit, u32 *val)
+{
+	u32 status = 0;
+	int i, ret;
+
+	for (i = 0; i < CANE_PANGO_SRAM_RETRIES; i++) {
+		ret = cane_mdio_read_direct(fpga, addr, val);
+		if (ret < 0)
+			return ret;
+		ret = cane_mdio_read_direct(fpga, CANE_REG_IND_STATUS, &status);
+		if (ret < 0)
+			return ret;
+		if (status & ready_bit)
+			return 0;
+	}
+	dev_warn_once(fpga->dev,
+		      "Pango GPON SRAM read 0x%05x ready bit 0x%x busy after %d retries (status=0x%08x)\n",
+		      addr, ready_bit, CANE_PANGO_SRAM_RETRIES, status);
+	return 0;
+}
+
+static int cane_pango_sram_write_locked(struct cane_fpga *fpga, u32 addr,
+					u32 val, u32 ready_bit)
+{
+	u32 status = 0;
+	int i, ret;
+
+	for (i = 0; i < CANE_PANGO_SRAM_RETRIES; i++) {
+		ret = cane_mdio_write_direct(fpga, addr, val);
+		if (ret < 0)
+			return ret;
+		ret = cane_mdio_read_direct(fpga, CANE_REG_IND_STATUS, &status);
+		if (ret < 0)
+			return ret;
+		if (status & ready_bit)
+			return 0;
+	}
+	dev_warn_once(fpga->dev,
+		      "Pango GPON SRAM write 0x%05x ready bit 0x%x busy after %d retries (status=0x%08x)\n",
+		      addr, ready_bit, CANE_PANGO_SRAM_RETRIES, status);
+	return 0;
 }
 
 static int cane_reg_read_locked(struct cane_fpga *fpga, u32 addr, u32 *val)
@@ -188,8 +261,18 @@ static int cane_reg_read_locked(struct cane_fpga *fpga, u32 addr, u32 *val)
 	u32 ready_bit, readback_reg, dummy;
 	int ret;
 
-	if (!cane_fpga_indirect_info(addr, &ready_bit, &readback_reg))
-		return cane_mdio_read_direct(fpga, addr, val);
+	if (!cane_fpga_indirect_info(addr, &ready_bit, &readback_reg)) {
+		ret = cane_mdio_read_direct(fpga, addr, val);
+		if (ret == 0 && addr == CANE_REG_VERSION && cane_version_valid(*val))
+			fpga->fpga_version = *val;
+		return ret;
+	}
+
+	if (cane_is_gen1_direct_sram(fpga)) {
+		if (ready_bit == CANE_IND_READY_410)
+			return cane_mdio_read_direct(fpga, addr, val);
+		return cane_pango_sram_read_locked(fpga, addr, ready_bit, val);
+	}
 
 	ret = cane_mdio_read_direct(fpga, addr, &dummy);
 	if (ret < 0)
@@ -205,11 +288,18 @@ static int cane_reg_write_locked(struct cane_fpga *fpga, u32 addr, u32 val)
 	u32 ready_bit, readback_reg;
 	int ret;
 
+	if (!cane_fpga_indirect_info(addr, &ready_bit, &readback_reg))
+		return cane_mdio_write_direct(fpga, addr, val);
+
+	if (cane_is_gen1_direct_sram(fpga)) {
+		if (ready_bit == CANE_IND_READY_410)
+			return cane_mdio_write_direct(fpga, addr, val);
+		return cane_pango_sram_write_locked(fpga, addr, val, ready_bit);
+	}
+
 	ret = cane_mdio_write_direct(fpga, addr, val);
 	if (ret < 0)
 		return ret;
-	if (!cane_fpga_indirect_info(addr, &ready_bit, &readback_reg))
-		return 0;
 	return cane_poll_indirect_ready(fpga, ready_bit);
 }
 
@@ -321,7 +411,7 @@ static int cane_ioctl_load_begin_locked(struct cane_fpga *fpga,
 	if (!(req->flags & CANE_FPGA_LOAD_FORCE) &&
 	    gpiod_get_value_cansleep(fpga->done_gpio) > 0 &&
 	    cane_reg_read_locked(fpga, CANE_REG_VERSION, &version) == 0 &&
-	    version == CANE_FPGA_EXPECTED_VERSION) {
+	    cane_version_valid(version)) {
 		req->already_loaded = 1;
 		req->fpga_version = version;
 		return 0;
@@ -376,6 +466,7 @@ static int cane_ioctl_load_begin_locked(struct cane_fpga *fpga,
 
 	fpga->load_owner = file;
 	fpga->load_bytes = 0;
+	fpga->fpga_version = 0;
 	return 0;
 }
 
@@ -426,7 +517,7 @@ static int cane_ioctl_load_end_locked(struct cane_fpga *fpga,
 		return ret;
 	rsp->fpga_version = version;
 
-	if (version == CANE_FPGA_EXPECTED_VERSION &&
+	if (cane_version_valid(version) &&
 	    cane_reg_read_locked(fpga, CANE_REG_MODE, &mode) == 0 &&
 	    mode != 0)
 		cane_reg_write_locked(fpga, CANE_REG_MODE, 0);

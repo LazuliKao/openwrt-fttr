@@ -61,6 +61,31 @@ const fn allocations() -> [super::resources::OnuResources; ONU_COUNT] {
 }
 
 #[cfg(feature = "platform-tianyi-tyfza1")]
+const fn pango_gen1_allocations() -> [super::resources::OnuResources; ONU_COUNT] {
+    let mut entries = [super::resources::OnuResources {
+        onu_id: 0,
+        alloc_id: 0,
+        gem_id: 0,
+        interface: None,
+    }; ONU_COUNT];
+    let mut index = 0;
+    while index < entries.len() {
+        let hw_slot = fpga::hw_slot_for(fpga::FpgaGeneration::PangoGen1, index as u8) as u16;
+        // Stock Pango P2GL (`0x23091441`) allocates hardware slots 63 down to 48
+        // with Alloc-ID / GEM-ID / 802.1Q S-TAG = 256 + hw_slot (`319..=304`),
+        // matching `EXTERNAL_SWITCH_PVID_START = 304` and `max_allocId = 319`.
+        entries[index] = super::resources::OnuResources {
+            onu_id: index as u8,
+            alloc_id: 256 + hw_slot,
+            gem_id: 256 + hw_slot,
+            interface: Some(DOWNSTREAM_INTERFACES[index]),
+        };
+        index += 1;
+    }
+    entries
+}
+
+#[cfg(feature = "platform-tianyi-tyfza1")]
 pub const RESOURCES: super::resources::Resources = super::resources::Resources {
     onu_ids: &ONU_IDS,
     management_interfaces: &["fttr0"],
@@ -68,6 +93,23 @@ pub const RESOURCES: super::resources::Resources = super::resources::Resources {
     downstream_interfaces: &DOWNSTREAM_INTERFACES,
     allocations: &allocations(),
 };
+
+#[cfg(feature = "platform-tianyi-tyfza1")]
+pub const PANGO_GEN1_RESOURCES: super::resources::Resources = super::resources::Resources {
+    onu_ids: &ONU_IDS,
+    management_interfaces: &["fttr0"],
+    capture_interface: Some("fttr0"),
+    downstream_interfaces: &DOWNSTREAM_INTERFACES,
+    allocations: &pango_gen1_allocations(),
+};
+
+#[cfg(feature = "platform-tianyi-tyfza1")]
+pub fn active_resources() -> &'static super::resources::Resources {
+    match fpga::active_generation() {
+        fpga::FpgaGeneration::PangoGen1 => &PANGO_GEN1_RESOURCES,
+        fpga::FpgaGeneration::CaneGen2 => &RESOURCES,
+    }
+}
 
 #[derive(Debug)]
 pub struct Tyfza1;
@@ -101,5 +143,16 @@ mod resource_tests {
             assert_eq!(entry.interface.unwrap(), format!("fttr{}", slot + 1));
         }
         assert!(RESOURCES.onu(16).is_err());
+
+        PANGO_GEN1_RESOURCES.validate().unwrap();
+        assert_eq!(PANGO_GEN1_RESOURCES.onu_ids.len(), 16);
+        for slot in 0..16u8 {
+            let entry = PANGO_GEN1_RESOURCES.onu(slot).unwrap();
+            let expected = 319 - u16::from(slot);
+            assert_eq!(entry.onu_id, slot);
+            assert_eq!(entry.alloc_id, expected);
+            assert_eq!(entry.gem_id, expected);
+            assert_eq!(entry.interface.unwrap(), format!("fttr{}", slot + 1));
+        }
     }
 }

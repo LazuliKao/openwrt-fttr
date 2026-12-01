@@ -1,5 +1,5 @@
 //! Tianyi TYFZA1 implementation of the shared `PlatformBackend` boundary.
-use super::{diagnostics::Tyfza1Diagnostics, health, omci, runtime, Tyfza1, RESOURCES};
+use super::{diagnostics::Tyfza1Diagnostics, health, omci, runtime, Tyfza1};
 use crate::{
     controller::inventory::WorkerRequest,
     platform::{
@@ -23,7 +23,7 @@ impl PlatformBackend for Tyfza1 {
     }
 
     fn resources(&self) -> &'static Resources {
-        &RESOURCES
+        super::active_resources()
     }
 
     fn operations(&self) -> fttr_api::PlatformOperations {

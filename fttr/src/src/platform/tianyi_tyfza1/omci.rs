@@ -1,5 +1,6 @@
 //! Cane 2.5G FPGA Mode 0x13 (64-byte EtherType 0x8888) OMCI transport directly
 //! over native Linux `fttr0` via `AF_PACKET` (zero custom `molt_omci` netdev).
+use super::fpga::{self, FpgaGeneration};
 use crate::{
     platform::openwrt::packet::PacketSocket,
     pon_engine::omci::{session::OmciTransport, wire::BaselineFrame},
@@ -23,19 +24,29 @@ pub const MODE13_FRAME_LEN: usize = 64;
 const MAX_QUEUED_FRAMES_PER_ONU: usize = 64;
 
 /// Encodes a 48-byte ITU-T G.988 baseline OMCI frame (including trailer + CRC-32)
-/// into the Cane FPGA Mode 0x13 64-byte Ethernet frame format.
-pub fn encode_mode13_frame(onu_id: u8, frame: &BaselineFrame) -> [u8; MODE13_FRAME_LEN] {
+/// into the Cane FPGA Mode 0x13 64-byte Ethernet frame format using the wire `hw_onu_id`.
+pub fn encode_mode13_frame_for_hw(hw_onu_id: u16, frame: &BaselineFrame) -> [u8; MODE13_FRAME_LEN] {
     let mut raw = [0u8; MODE13_FRAME_LEN];
     raw[0..6].copy_from_slice(&ONU_OMCI_MAC);
     raw[6..12].copy_from_slice(&OLT_OMCI_MAC);
     raw[12..14].copy_from_slice(&OMCI_ETHERTYPE.to_be_bytes());
-    raw[14..16].copy_from_slice(&u16::from(onu_id).to_be_bytes());
+    raw[14..16].copy_from_slice(&hw_onu_id.to_be_bytes());
     raw[16..64].copy_from_slice(&frame.to_bytes());
     raw
 }
 
-/// Decodes a Cane FPGA Mode 0x13 upstream OMCI Ethernet frame received on `fttr0`.
-pub fn decode_mode13_frame(bytes: &[u8]) -> Option<(u8, BaselineFrame)> {
+/// Encodes a 48-byte ITU-T G.988 baseline OMCI frame (including trailer + CRC-32)
+/// into the Cane FPGA Mode 0x13 64-byte Ethernet frame format.
+pub fn encode_mode13_frame(onu_id: u8, frame: &BaselineFrame) -> [u8; MODE13_FRAME_LEN] {
+    encode_mode13_frame_for_hw(u16::from(onu_id), frame)
+}
+
+/// Decodes a Cane FPGA Mode 0x13 upstream OMCI Ethernet frame received on `fttr0`,
+/// mapping the wire hardware ONU-ID back to logical slot `0..15` for `generation`.
+pub fn decode_mode13_frame_for_generation(
+    bytes: &[u8],
+    generation: FpgaGeneration,
+) -> Option<(u8, BaselineFrame)> {
     if bytes.len() < MODE13_FRAME_LEN {
         return None;
     }
@@ -46,12 +57,17 @@ pub fn decode_mode13_frame(bytes: &[u8]) -> Option<(u8, BaselineFrame)> {
     if bytes[6..12] == OLT_OMCI_MAC {
         return None;
     }
-    let onu_id = u16::from_be_bytes([bytes[14], bytes[15]]);
-    if onu_id >= u16::from(super::fpga::MAX_SLOTS) {
-        return None;
-    }
+    let hw_onu_id = u16::from_be_bytes([bytes[14], bytes[15]]);
+    let logical_slot = u8::try_from(hw_onu_id)
+        .ok()
+        .and_then(|hw| fpga::logical_slot_for(generation, hw))?;
     let frame = BaselineFrame::from_bytes(&bytes[16..64]).ok()?;
-    Some((onu_id as u8, frame))
+    Some((logical_slot, frame))
+}
+
+/// Decodes a Cane Gen2 FPGA Mode 0x13 upstream OMCI Ethernet frame received on `fttr0`.
+pub fn decode_mode13_frame(bytes: &[u8]) -> Option<(u8, BaselineFrame)> {
+    decode_mode13_frame_for_generation(bytes, FpgaGeneration::CaneGen2)
 }
 
 #[repr(C)]
@@ -147,12 +163,17 @@ pub(crate) type OmciQueues = Arc<Mutex<BTreeMap<u8, VecDeque<BaselineFrame>>>>;
 pub(crate) struct OmciHub {
     socket: Arc<PacketSocket>,
     queues: OmciQueues,
+    generation: FpgaGeneration,
     stop: Arc<AtomicBool>,
     rx_thread: Option<JoinHandle<()>>,
 }
 
 impl OmciHub {
-    pub(crate) fn start(iface: &str, queues: OmciQueues) -> io::Result<Self> {
+    pub(crate) fn start(
+        iface: &str,
+        queues: OmciQueues,
+        generation: FpgaGeneration,
+    ) -> io::Result<Self> {
         let iface_name = iface.to_owned();
         let socket = Arc::new(PacketSocket::open_filtered(iface, true, |fd| {
             attach_omci_filter_and_promisc(fd, &iface_name)
@@ -179,7 +200,9 @@ impl OmciHub {
                     loop {
                         match rx_sock.receive_into(&mut buf) {
                             Ok(Some((bytes, _kind, _vlan))) => {
-                                if let Some((onu_id, frame)) = decode_mode13_frame(bytes) {
+                                if let Some((onu_id, frame)) =
+                                    decode_mode13_frame_for_generation(bytes, generation)
+                                {
                                     if let Ok(mut map) = rx_queues.lock() {
                                         let q = map.entry(onu_id).or_default();
                                         while q.len() >= MAX_QUEUED_FRAMES_PER_ONU {
@@ -205,13 +228,15 @@ impl OmciHub {
         Ok(Self {
             socket,
             queues,
+            generation,
             stop,
             rx_thread: Some(rx_thread),
         })
     }
 
     pub(crate) fn send(&self, onu_id: u8, frame: &BaselineFrame) -> io::Result<()> {
-        let raw = encode_mode13_frame(onu_id, frame);
+        let hw_onu_id = fpga::hw_slot_for(self.generation, onu_id);
+        let raw = encode_mode13_frame_for_hw(u16::from(hw_onu_id), frame);
         self.socket.transmit(&raw)
     }
 
@@ -301,5 +326,20 @@ mod tests {
         // Corrupted CRC must fail decode.
         rx[63] ^= 0xff;
         assert!(decode_mode13_frame(&rx).is_none());
+
+        // Pango P2GL Gen1 maps logical slot 0 <-> wire hw_onu_id 63 (0x003f).
+        let pango_tx = encode_mode13_frame_for_hw(
+            u16::from(fpga::hw_slot_for(FpgaGeneration::PangoGen1, 0)),
+            &req,
+        );
+        assert_eq!(&pango_tx[14..16], &[0x00, 0x3f]);
+        let mut pango_rx = pango_tx;
+        pango_rx[0..6].copy_from_slice(&OLT_OMCI_MAC);
+        pango_rx[6..12].copy_from_slice(&ONU_OMCI_MAC);
+        let (logical_slot, decoded) =
+            decode_mode13_frame_for_generation(&pango_rx, FpgaGeneration::PangoGen1)
+                .expect("valid Pango Gen1 upstream OMCI");
+        assert_eq!(logical_slot, 0);
+        assert_eq!(decoded.transaction_id, 0x1234);
     }
 }
