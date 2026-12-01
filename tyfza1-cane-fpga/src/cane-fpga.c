@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Thin MDIO Clause-22 register transport, GPIO control, NVMEM calibration
+ * readback, and DW-SPI0 bitstream streaming for the Tianyi TYFZA1 Cane 2.5G
+ * FTTR FPGA (/dev/fpga_mdio).
+ *
+ * All GPON/SerDes/optical/OMCI policy lives in openwrt-fttr userspace.
+ */
+#include <linux/clk.h>
+#include <linux/compat.h>
+#include <linux/delay.h>
+#include <linux/fs.h>
+#include <linux/gpio/consumer.h>
+#include <linux/io.h>
+#include <linux/kref.h>
+#include <linux/ktime.h>
+#include <linux/mdio.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/nvmem-consumer.h>
+#include <linux/of.h>
+#include <linux/of_mdio.h>
+#include <linux/phy.h>
+#include <linux/pinctrl/consumer.h>
+#include <linux/platform_device.h>
+#include <linux/sched.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include "cane-fpga-uapi.h"
+
+#define CANE_FPGA_DEFAULT_MDIO_ADDR	0x0f
+#define CANE_FPGA_EXPECTED_VERSION	0x24022300U
+
+/* Cane FPGA MDIO Clause-22 bridge registers on PHY address 0x0f. */
+#define CANE_MDIO_ADDR_LO		0x10
+#define CANE_MDIO_ADDR_HI		0x11
+#define CANE_MDIO_WDATA_LO		0x12
+#define CANE_MDIO_WDATA_HI		0x13
+#define CANE_MDIO_RDATA_LO		0x14
+#define CANE_MDIO_RDATA_HI		0x15
+#define CANE_MDIO_READ_BIT		0x8000U
+
+/* Cane FPGA indirect GPON MAC table ready/readback registers. */
+#define CANE_REG_VERSION		0x00000000U
+#define CANE_REG_MODE			0x00000011U
+#define CANE_REG_IND_STATUS		0x00040040U
+#define CANE_REG_IND_RDATA_404		0x00040072U
+#define CANE_REG_IND_RDATA_408		0x00040073U
+#define CANE_REG_IND_RDATA_410		0x00040074U
+#define CANE_IND_READY_408		BIT(0)
+#define CANE_IND_READY_404		BIT(1)
+#define CANE_IND_READY_410		BIT(2)
+#define CANE_IND_POLL_ATTEMPTS		50
+
+/* DesignWare APB SSI (DW-SPI0) register offsets for bitstream streaming. */
+#define DW_SPI_CTRLR0			0x00
+#define DW_SPI_SSIENR			0x08
+#define DW_SPI_SER			0x10
+#define DW_SPI_BAUDR			0x14
+#define DW_SPI_SR			0x28
+#define DW_SPI_DR			0x60
+
+#define DW_SPI_CTRLR0_TX_8BIT		0x0107U	/* TMOD=TX_ONLY, DFS=8-bit */
+#define DW_SPI_BAUDR_31M25		4U	/* 125 MHz APB / 4 = 31.25 MHz */
+#define DW_SPI_SR_BUSY			BIT(0)
+#define DW_SPI_SR_TFNF			BIT(1)
+#define DW_SPI_SR_TFE			BIT(2)
+
+#define CANE_SPI_TRAILING_BYTES		64U
+#define CANE_SPI_CHUNK_SIZE		4096U
+#define CANE_SPI_MAX_BITSTREAM		(16U * 1024U * 1024U)
+#define CANE_SPI_BYTE_TIMEOUT_US	10000U
+#define CANE_SPI_DRAIN_TIMEOUT_US	50000U
+#define CANE_INIT_B_TIMEOUT_MS		100U
+#define CANE_DONE_TIMEOUT_MS		200U
+
+struct cane_fpga {
+	struct miscdevice misc;
+	struct kref refs;
+	struct mutex lock;
+	struct device *dev;
+	struct mii_bus *mdio_bus;
+	u32 mdio_addr;
+	void __iomem *spi_base;
+	struct clk *apb_clk;
+	struct pinctrl *pctl;
+	struct pinctrl_state *spi_state;
+	struct gpio_desc *enable_gpio;
+	struct gpio_desc *init_b_gpio;
+	struct gpio_desc *done_gpio;
+	struct gpio_desc *prog_b_gpio;
+	struct file *load_owner;
+	u32 load_bytes;
+	bool present;
+};
+
+static void cane_fpga_free(struct kref *refs)
+{
+	struct cane_fpga *fpga = container_of(refs, struct cane_fpga, refs);
+
+	mutex_destroy(&fpga->lock);
+	kfree(fpga);
+}
+
+static bool cane_fpga_indirect_info(u32 addr, u32 *ready_bit, u32 *readback_reg)
+{
+	if (addr >= 0x40400U && addr <= 0x4047fU) {
+		*ready_bit = CANE_IND_READY_404;
+		*readback_reg = CANE_REG_IND_RDATA_404;
+		return true;
+	}
+	if (addr >= 0x40800U && addr <= 0x408ffU) {
+		*ready_bit = CANE_IND_READY_408;
+		*readback_reg = CANE_REG_IND_RDATA_408;
+		return true;
+	}
+	if (addr >= 0x41000U && addr <= 0x417ffU) {
+		*ready_bit = CANE_IND_READY_410;
+		*readback_reg = CANE_REG_IND_RDATA_410;
+		return true;
+	}
+	return false;
+}
+
+static int cane_mdio_write_direct(struct cane_fpga *fpga, u32 addr, u32 val)
+{
+	int ret;
+
+	ret = mdiobus_write(fpga->mdio_bus, fpga->mdio_addr, CANE_MDIO_ADDR_LO,
+			    addr & 0xffffU);
+	if (ret < 0)
+		return ret;
+	ret = mdiobus_write(fpga->mdio_bus, fpga->mdio_addr, CANE_MDIO_ADDR_HI,
+			    (addr >> 16) & 0x7fffU);
+	if (ret < 0)
+		return ret;
+	ret = mdiobus_write(fpga->mdio_bus, fpga->mdio_addr, CANE_MDIO_WDATA_LO,
+			    val & 0xffffU);
+	if (ret < 0)
+		return ret;
+	return mdiobus_write(fpga->mdio_bus, fpga->mdio_addr, CANE_MDIO_WDATA_HI,
+			     (val >> 16) & 0xffffU);
+}
+
+static int cane_mdio_read_direct(struct cane_fpga *fpga, u32 addr, u32 *val)
+{
+	int ret, lo, hi;
+
+	ret = mdiobus_write(fpga->mdio_bus, fpga->mdio_addr, CANE_MDIO_ADDR_LO,
+			    addr & 0xffffU);
+	if (ret < 0)
+		return ret;
+	ret = mdiobus_write(fpga->mdio_bus, fpga->mdio_addr, CANE_MDIO_ADDR_HI,
+			    ((addr >> 16) & 0x7fffU) | CANE_MDIO_READ_BIT);
+	if (ret < 0)
+		return ret;
+	lo = mdiobus_read(fpga->mdio_bus, fpga->mdio_addr, CANE_MDIO_RDATA_LO);
+	if (lo < 0)
+		return lo;
+	hi = mdiobus_read(fpga->mdio_bus, fpga->mdio_addr, CANE_MDIO_RDATA_HI);
+	if (hi < 0)
+		return hi;
+
+	*val = (((u32)hi & 0xffffU) << 16) | ((u32)lo & 0xffffU);
+	return 0;
+}
+
+static int cane_poll_indirect_ready(struct cane_fpga *fpga, u32 ready_bit)
+{
+	int i, ret;
+	u32 status = 0;
+
+	for (i = 0; i < CANE_IND_POLL_ATTEMPTS; i++) {
+		ret = cane_mdio_read_direct(fpga, CANE_REG_IND_STATUS, &status);
+		if (ret < 0)
+			return ret;
+		if (status & ready_bit)
+			return 0;
+		usleep_range(100, 150);
+	}
+	return -ETIMEDOUT;
+}
+
+static int cane_reg_read_locked(struct cane_fpga *fpga, u32 addr, u32 *val)
+{
+	u32 ready_bit, readback_reg, dummy;
+	int ret;
+
+	if (!cane_fpga_indirect_info(addr, &ready_bit, &readback_reg))
+		return cane_mdio_read_direct(fpga, addr, val);
+
+	ret = cane_mdio_read_direct(fpga, addr, &dummy);
+	if (ret < 0)
+		return ret;
+	ret = cane_poll_indirect_ready(fpga, ready_bit);
+	if (ret < 0)
+		return ret;
+	return cane_mdio_read_direct(fpga, readback_reg, val);
+}
+
+static int cane_reg_write_locked(struct cane_fpga *fpga, u32 addr, u32 val)
+{
+	u32 ready_bit, readback_reg;
+	int ret;
+
+	ret = cane_mdio_write_direct(fpga, addr, val);
+	if (ret < 0)
+		return ret;
+	if (!cane_fpga_indirect_info(addr, &ready_bit, &readback_reg))
+		return 0;
+	return cane_poll_indirect_ready(fpga, ready_bit);
+}
+
+static int cane_spi_wait_tfnf(struct cane_fpga *fpga)
+{
+	ktime_t deadline = ktime_add_us(ktime_get(), CANE_SPI_BYTE_TIMEOUT_US);
+
+	while (!(readl(fpga->spi_base + DW_SPI_SR) & DW_SPI_SR_TFNF)) {
+		if (!ktime_before(ktime_get(), deadline))
+			return -ETIMEDOUT;
+		cpu_relax();
+	}
+	return 0;
+}
+
+static int cane_spi_wait_drain(struct cane_fpga *fpga)
+{
+	ktime_t deadline = ktime_add_us(ktime_get(), CANE_SPI_DRAIN_TIMEOUT_US);
+	u32 sr;
+
+	for (;;) {
+		sr = readl(fpga->spi_base + DW_SPI_SR);
+		if ((sr & DW_SPI_SR_TFE) && !(sr & DW_SPI_SR_BUSY))
+			return 0;
+		if (!ktime_before(ktime_get(), deadline))
+			return -ETIMEDOUT;
+		usleep_range(50, 100);
+	}
+}
+
+static void cane_spi_abort_locked(struct cane_fpga *fpga)
+{
+	if (fpga->spi_base)
+		writel(0, fpga->spi_base + DW_SPI_SSIENR);
+	fpga->load_owner = NULL;
+	fpga->load_bytes = 0;
+}
+
+static u32 cane_status_flags_locked(struct cane_fpga *fpga)
+{
+	u32 flags = 0;
+
+	if (fpga->init_b_gpio && gpiod_get_value_cansleep(fpga->init_b_gpio) > 0)
+		flags |= CANE_FPGA_STATUS_INIT_B;
+	if (fpga->done_gpio && gpiod_get_value_cansleep(fpga->done_gpio) > 0)
+		flags |= CANE_FPGA_STATUS_DONE;
+	if (fpga->spi_base)
+		flags |= CANE_FPGA_STATUS_HAS_SPI;
+	if (of_property_present(fpga->dev->of_node, "nvmem-cells"))
+		flags |= CANE_FPGA_STATUS_HAS_CAL_NVMEM;
+	if (fpga->load_owner)
+		flags |= CANE_FPGA_STATUS_LOADING;
+	return flags;
+}
+
+static int cane_ioctl_get_status_locked(struct cane_fpga *fpga,
+					struct cane_fpga_status *st)
+{
+	u32 version = 0;
+
+	memset(st, 0, sizeof(*st));
+	st->flags = cane_status_flags_locked(fpga);
+	if (!fpga->load_owner && cane_reg_read_locked(fpga, CANE_REG_VERSION, &version) == 0)
+		st->fpga_version = version;
+	return 0;
+}
+
+static int cane_ioctl_reset_pulse_locked(struct cane_fpga *fpga,
+					 const struct cane_fpga_reset_pulse *req)
+{
+	if (req->reserved[0] || req->reserved[1])
+		return -EINVAL;
+	if (req->low_ms < 1 || req->low_ms > 1000 || req->settle_ms > 2000)
+		return -EINVAL;
+	if (!fpga->prog_b_gpio)
+		return -EOPNOTSUPP;
+	if (fpga->load_owner)
+		return -EBUSY;
+
+	gpiod_direction_output(fpga->prog_b_gpio, 0);
+	msleep(req->low_ms);
+	gpiod_direction_output(fpga->prog_b_gpio, 1);
+	if (req->settle_ms)
+		msleep(req->settle_ms);
+	return 0;
+}
+
+static int cane_ioctl_load_begin_locked(struct cane_fpga *fpga,
+					struct file *file,
+					struct cane_fpga_load_begin *req)
+{
+	u32 version = 0;
+	u32 baudr = DW_SPI_BAUDR_31M25;
+	unsigned long apb_rate;
+	unsigned int i;
+	int ret;
+
+	if (req->reserved || (req->flags & ~CANE_FPGA_LOAD_FORCE))
+		return -EINVAL;
+	if (!fpga->spi_base || !fpga->enable_gpio || !fpga->init_b_gpio ||
+	    !fpga->done_gpio || !fpga->prog_b_gpio)
+		return -EOPNOTSUPP;
+	if (fpga->load_owner)
+		return -EBUSY;
+
+	req->already_loaded = 0;
+	req->fpga_version = 0;
+
+	if (!(req->flags & CANE_FPGA_LOAD_FORCE) &&
+	    gpiod_get_value_cansleep(fpga->done_gpio) > 0 &&
+	    cane_reg_read_locked(fpga, CANE_REG_VERSION, &version) == 0 &&
+	    version == CANE_FPGA_EXPECTED_VERSION) {
+		req->already_loaded = 1;
+		req->fpga_version = version;
+		return 0;
+	}
+
+	if (fpga->pctl && fpga->spi_state) {
+		ret = pinctrl_select_state(fpga->pctl, fpga->spi_state);
+		if (ret) {
+			dev_err(fpga->dev, "failed to select spi pinctrl state: %d\n", ret);
+			return ret;
+		}
+	}
+
+	gpiod_direction_output(fpga->enable_gpio, 1);
+	msleep(50);
+
+	gpiod_direction_output(fpga->prog_b_gpio, 1);
+	msleep(2);
+	gpiod_direction_output(fpga->prog_b_gpio, 0);
+	msleep(25);
+	gpiod_direction_output(fpga->prog_b_gpio, 1);
+	msleep(10);
+
+	for (i = 0; i < CANE_INIT_B_TIMEOUT_MS; i++) {
+		if (gpiod_get_value_cansleep(fpga->init_b_gpio) > 0)
+			break;
+		msleep(1);
+	}
+	if (i == CANE_INIT_B_TIMEOUT_MS) {
+		dev_err(fpga->dev, "FPGA INIT_B did not assert within %u ms\n",
+			CANE_INIT_B_TIMEOUT_MS);
+		return -ETIMEDOUT;
+	}
+
+	if (fpga->apb_clk) {
+		apb_rate = clk_get_rate(fpga->apb_clk);
+		if (apb_rate >= 62500000UL) {
+			/* Keep SCK <= 31.25 MHz, even divider >= 4. */
+			baudr = DIV_ROUND_UP(apb_rate, 31250000UL);
+			if (baudr < 4)
+				baudr = 4;
+			if (baudr & 1U)
+				baudr++;
+		}
+	}
+
+	writel(0, fpga->spi_base + DW_SPI_SSIENR);
+	writel(DW_SPI_CTRLR0_TX_8BIT, fpga->spi_base + DW_SPI_CTRLR0);
+	writel(baudr, fpga->spi_base + DW_SPI_BAUDR);
+	writel(0x1U, fpga->spi_base + DW_SPI_SER);
+	writel(1, fpga->spi_base + DW_SPI_SSIENR);
+
+	fpga->load_owner = file;
+	fpga->load_bytes = 0;
+	return 0;
+}
+
+static int cane_ioctl_load_end_locked(struct cane_fpga *fpga,
+				      struct file *file,
+				      struct cane_fpga_load_end *rsp)
+{
+	u32 version = 0, mode = 0;
+	unsigned int i;
+	int ret;
+
+	if (fpga->load_owner != file)
+		return -EINVAL;
+
+	memset(rsp, 0, sizeof(*rsp));
+	rsp->bytes_loaded = fpga->load_bytes;
+
+	for (i = 0; i < CANE_SPI_TRAILING_BYTES; i++) {
+		ret = cane_spi_wait_tfnf(fpga);
+		if (ret) {
+			cane_spi_abort_locked(fpga);
+			return ret;
+		}
+		writel(0xffU, fpga->spi_base + DW_SPI_DR);
+	}
+
+	ret = cane_spi_wait_drain(fpga);
+	cane_spi_abort_locked(fpga);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < CANE_DONE_TIMEOUT_MS; i++) {
+		if (gpiod_get_value_cansleep(fpga->done_gpio) > 0)
+			break;
+		msleep(1);
+	}
+
+	rsp->flags = cane_status_flags_locked(fpga);
+	if (!(rsp->flags & CANE_FPGA_STATUS_DONE)) {
+		dev_err(fpga->dev, "FPGA DONE did not assert after %u bytes\n",
+			rsp->bytes_loaded);
+		return -EIO;
+	}
+
+	msleep(20);
+	ret = cane_reg_read_locked(fpga, CANE_REG_VERSION, &version);
+	if (ret < 0)
+		return ret;
+	rsp->fpga_version = version;
+
+	if (version == CANE_FPGA_EXPECTED_VERSION &&
+	    cane_reg_read_locked(fpga, CANE_REG_MODE, &mode) == 0 &&
+	    mode != 0)
+		cane_reg_write_locked(fpga, CANE_REG_MODE, 0);
+
+	return 0;
+}
+
+static int cane_ioctl_read_cal_locked(struct cane_fpga *fpga,
+				      struct cane_fpga_calibration *cal)
+{
+	struct nvmem_cell *cell;
+	void *buf;
+	size_t len = 0;
+
+	memset(cal, 0, sizeof(*cal));
+	cell = nvmem_cell_get(fpga->dev, "calibration");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	if (len == 0 || len > CANE_FPGA_CAL_MAX_BYTES) {
+		kfree(buf);
+		return -EMSGSIZE;
+	}
+
+	memcpy(cal->data, buf, len);
+	cal->length = (u32)len;
+	kfree(buf);
+	return 0;
+}
+
+static int cane_fpga_open(struct inode *inode, struct file *file)
+{
+	struct cane_fpga *fpga = container_of(file->private_data,
+					      struct cane_fpga, misc);
+	int ret = 0;
+
+	mutex_lock(&fpga->lock);
+	if (!fpga->present) {
+		ret = -ENODEV;
+	} else {
+		kref_get(&fpga->refs);
+		file->private_data = fpga;
+		nonseekable_open(inode, file);
+	}
+	mutex_unlock(&fpga->lock);
+	return ret;
+}
+
+static int cane_fpga_release(struct inode *inode, struct file *file)
+{
+	struct cane_fpga *fpga = file->private_data;
+
+	mutex_lock(&fpga->lock);
+	if (fpga->load_owner == file)
+		cane_spi_abort_locked(fpga);
+	mutex_unlock(&fpga->lock);
+	kref_put(&fpga->refs, cane_fpga_free);
+	return 0;
+}
+
+static ssize_t cane_fpga_write(struct file *file, const char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	struct cane_fpga *fpga = file->private_data;
+	u8 *chunk;
+	size_t written = 0;
+	int ret = 0;
+
+	if (count == 0)
+		return 0;
+
+	chunk = kmalloc(min_t(size_t, count, CANE_SPI_CHUNK_SIZE), GFP_KERNEL);
+	if (!chunk)
+		return -ENOMEM;
+
+	mutex_lock(&fpga->lock);
+	if (!fpga->present) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (fpga->load_owner != file) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	if (count > CANE_SPI_MAX_BITSTREAM - fpga->load_bytes) {
+		cane_spi_abort_locked(fpga);
+		ret = -EFBIG;
+		goto out_unlock;
+	}
+
+	while (written < count) {
+		size_t step = min_t(size_t, count - written, CANE_SPI_CHUNK_SIZE);
+		size_t i;
+
+		if (copy_from_user(chunk, ubuf + written, step)) {
+			cane_spi_abort_locked(fpga);
+			ret = -EFAULT;
+			goto out_unlock;
+		}
+		for (i = 0; i < step; i++) {
+			ret = cane_spi_wait_tfnf(fpga);
+			if (ret) {
+				cane_spi_abort_locked(fpga);
+				goto out_unlock;
+			}
+			writel(chunk[i], fpga->spi_base + DW_SPI_DR);
+		}
+		written += step;
+		fpga->load_bytes += (u32)step;
+		cond_resched();
+	}
+
+out_unlock:
+	mutex_unlock(&fpga->lock);
+	kfree(chunk);
+	return ret ? ret : (ssize_t)written;
+}
+
+static long cane_fpga_ioctl(struct file *file, unsigned int cmd,
+			    unsigned long arg)
+{
+	struct cane_fpga *fpga = file->private_data;
+	void __user *uarg = (void __user *)arg;
+	int ret;
+
+	mutex_lock(&fpga->lock);
+	if (!fpga->present) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+
+	switch (cmd) {
+	case CANE_FPGA_IOC_READ: {
+		struct cane_fpga_reg reg;
+
+		if (fpga->load_owner) {
+			ret = -EBUSY;
+			break;
+		}
+		if (copy_from_user(&reg, uarg, sizeof(reg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cane_reg_read_locked(fpga, reg.addr, &reg.val);
+		if (!ret && copy_to_user(uarg, &reg, sizeof(reg)))
+			ret = -EFAULT;
+		break;
+	}
+	case CANE_FPGA_IOC_WRITE: {
+		struct cane_fpga_reg reg;
+
+		if (fpga->load_owner) {
+			ret = -EBUSY;
+			break;
+		}
+		if (copy_from_user(&reg, uarg, sizeof(reg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cane_reg_write_locked(fpga, reg.addr, reg.val);
+		break;
+	}
+	case CANE_FPGA_IOC_GET_STATUS: {
+		struct cane_fpga_status st;
+
+		ret = cane_ioctl_get_status_locked(fpga, &st);
+		if (!ret && copy_to_user(uarg, &st, sizeof(st)))
+			ret = -EFAULT;
+		break;
+	}
+	case CANE_FPGA_IOC_RESET_PULSE: {
+		struct cane_fpga_reset_pulse req;
+
+		if (copy_from_user(&req, uarg, sizeof(req))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cane_ioctl_reset_pulse_locked(fpga, &req);
+		break;
+	}
+	case CANE_FPGA_IOC_LOAD_BEGIN: {
+		struct cane_fpga_load_begin req;
+
+		if (copy_from_user(&req, uarg, sizeof(req))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = cane_ioctl_load_begin_locked(fpga, file, &req);
+		if (!ret && copy_to_user(uarg, &req, sizeof(req))) {
+			if (fpga->load_owner == file)
+				cane_spi_abort_locked(fpga);
+			ret = -EFAULT;
+		}
+		break;
+	}
+	case CANE_FPGA_IOC_LOAD_END: {
+		struct cane_fpga_load_end rsp;
+
+		ret = cane_ioctl_load_end_locked(fpga, file, &rsp);
+		if (!ret && copy_to_user(uarg, &rsp, sizeof(rsp)))
+			ret = -EFAULT;
+		break;
+	}
+	case CANE_FPGA_IOC_READ_CAL: {
+		struct cane_fpga_calibration *cal;
+
+		cal = kmalloc(sizeof(*cal), GFP_KERNEL);
+		if (!cal) {
+			ret = -ENOMEM;
+			break;
+		}
+		ret = cane_ioctl_read_cal_locked(fpga, cal);
+		if (!ret && copy_to_user(uarg, cal, sizeof(*cal)))
+			ret = -EFAULT;
+		kfree(cal);
+		break;
+	}
+	default:
+		ret = -ENOTTY;
+		break;
+	}
+
+out_unlock:
+	mutex_unlock(&fpga->lock);
+	return ret;
+}
+
+static const struct file_operations cane_fpga_fops = {
+	.owner		= THIS_MODULE,
+	.open		= cane_fpga_open,
+	.release	= cane_fpga_release,
+	.write		= cane_fpga_write,
+	.unlocked_ioctl	= cane_fpga_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
+};
+
+static int cane_fpga_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *mdio_np;
+	struct resource *res;
+	struct cane_fpga *fpga;
+	int ret;
+
+	mdio_np = of_parse_phandle(dev->of_node, "mdio-bus", 0);
+	if (!mdio_np) {
+		dev_err(dev, "missing mdio-bus phandle\n");
+		return -EINVAL;
+	}
+
+	fpga = kzalloc(sizeof(*fpga), GFP_KERNEL);
+	if (!fpga) {
+		of_node_put(mdio_np);
+		return -ENOMEM;
+	}
+
+	kref_init(&fpga->refs);
+	mutex_init(&fpga->lock);
+	fpga->dev = dev;
+	fpga->mdio_addr = CANE_FPGA_DEFAULT_MDIO_ADDR;
+	of_property_read_u32(dev->of_node, "mdio-addr", &fpga->mdio_addr);
+	if (fpga->mdio_addr >= PHY_MAX_ADDR) {
+		of_node_put(mdio_np);
+		kref_put(&fpga->refs, cane_fpga_free);
+		return -EINVAL;
+	}
+
+	fpga->mdio_bus = of_mdio_find_bus(mdio_np);
+	of_node_put(mdio_np);
+	if (!fpga->mdio_bus) {
+		kref_put(&fpga->refs, cane_fpga_free);
+		return -EPROBE_DEFER;
+	}
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "spi");
+	if (res) {
+		fpga->spi_base = devm_ioremap_resource(dev, res);
+		if (IS_ERR(fpga->spi_base)) {
+			ret = PTR_ERR(fpga->spi_base);
+			goto err_put_bus;
+		}
+	}
+
+	fpga->apb_clk = devm_clk_get_optional(dev, NULL);
+	if (IS_ERR(fpga->apb_clk)) {
+		ret = PTR_ERR(fpga->apb_clk);
+		goto err_put_bus;
+	}
+
+	fpga->pctl = devm_pinctrl_get(dev);
+	if (IS_ERR(fpga->pctl)) {
+		fpga->pctl = NULL;
+	} else {
+		fpga->spi_state = pinctrl_lookup_state(fpga->pctl, "spi");
+		if (IS_ERR(fpga->spi_state))
+			fpga->spi_state = NULL;
+	}
+
+	fpga->enable_gpio = devm_gpiod_get_optional(dev, "enable", GPIOD_ASIS);
+	if (IS_ERR(fpga->enable_gpio)) {
+		ret = PTR_ERR(fpga->enable_gpio);
+		goto err_put_bus;
+	}
+	fpga->init_b_gpio = devm_gpiod_get_optional(dev, "init-b", GPIOD_IN);
+	if (IS_ERR(fpga->init_b_gpio)) {
+		ret = PTR_ERR(fpga->init_b_gpio);
+		goto err_put_bus;
+	}
+	fpga->done_gpio = devm_gpiod_get_optional(dev, "done", GPIOD_IN);
+	if (IS_ERR(fpga->done_gpio)) {
+		ret = PTR_ERR(fpga->done_gpio);
+		goto err_put_bus;
+	}
+	fpga->prog_b_gpio = devm_gpiod_get_optional(dev, "prog-b", GPIOD_ASIS);
+	if (IS_ERR(fpga->prog_b_gpio)) {
+		ret = PTR_ERR(fpga->prog_b_gpio);
+		goto err_put_bus;
+	}
+
+	fpga->misc.minor = MISC_DYNAMIC_MINOR;
+	fpga->misc.name = "fpga_mdio";
+	fpga->misc.fops = &cane_fpga_fops;
+	fpga->misc.parent = dev;
+	fpga->present = true;
+
+	ret = misc_register(&fpga->misc);
+	if (ret)
+		goto err_put_bus;
+
+	platform_set_drvdata(pdev, fpga);
+	dev_info(dev, "registered /dev/%s (mdio phy 0x%02x, spi %s)\n",
+		 fpga->misc.name, fpga->mdio_addr,
+		 fpga->spi_base ? "enabled" : "absent");
+	return 0;
+
+err_put_bus:
+	put_device(&fpga->mdio_bus->dev);
+	kref_put(&fpga->refs, cane_fpga_free);
+	return ret;
+}
+
+static void cane_fpga_remove(struct platform_device *pdev)
+{
+	struct cane_fpga *fpga = platform_get_drvdata(pdev);
+
+	mutex_lock(&fpga->lock);
+	cane_spi_abort_locked(fpga);
+	fpga->present = false;
+	mutex_unlock(&fpga->lock);
+
+	misc_deregister(&fpga->misc);
+	put_device(&fpga->mdio_bus->dev);
+	kref_put(&fpga->refs, cane_fpga_free);
+}
+
+static const struct of_device_id cane_fpga_of_match[] = {
+	{ .compatible = "realtek,cane-fttr-fpga" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, cane_fpga_of_match);
+
+static struct platform_driver cane_fpga_driver = {
+	.probe = cane_fpga_probe,
+	.remove = cane_fpga_remove,
+	.driver = {
+		.name = "tyfza1-cane-fpga",
+		.of_match_table = cane_fpga_of_match,
+	},
+};
+module_platform_driver(cane_fpga_driver);
+
+MODULE_DESCRIPTION("Tianyi TYFZA1 Cane 2.5G FTTR FPGA MDIO/SPI transport");
+MODULE_LICENSE("GPL");
