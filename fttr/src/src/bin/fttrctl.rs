@@ -50,19 +50,20 @@ Commands:\n  \
     ;
     for line in usage.lines() {
         let command = line.split_whitespace().next().unwrap_or("");
-        if !cfg!(feature = "platform-h3c-hm2004-du")
-            && matches!(
-                command,
-                "load-fpga"
-                    | "bosa-init"
-                    | "fpga-read"
-                    | "fpga-write"
-                    | "fpga-diag"
-                    | "bosa-diag"
-                    | "bosa-read"
-                    | "bosa-write"
-            )
-        {
+        if !cfg!(any(
+            feature = "platform-h3c-hm2004-du",
+            feature = "platform-tianyi-tyfza1"
+        )) && matches!(
+            command,
+            "load-fpga"
+                | "bosa-init"
+                | "fpga-read"
+                | "fpga-write"
+                | "fpga-diag"
+                | "bosa-diag"
+                | "bosa-read"
+                | "bosa-write"
+        ) {
             continue;
         }
         if !cfg!(feature = "platform-fiberhome-an4475-g2") && command == "pon-stats" {

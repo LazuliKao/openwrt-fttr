@@ -287,7 +287,11 @@ impl PonEngine {
         self.confirm_platform_onu_with_rate(id, vendor, sn, eqd, None, None)
     }
 
-    #[cfg(any(feature = "platform-fiberhome-an4475-g2", test))]
+    #[cfg(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1",
+        test
+    ))]
     pub(crate) fn confirm_platform_onu_with_rate(
         &mut self,
         id: u8,

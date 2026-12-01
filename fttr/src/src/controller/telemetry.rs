@@ -17,7 +17,10 @@ use std::{
 pub(super) mod fec;
 mod inventory;
 mod poll;
-#[cfg(feature = "platform-fiberhome-an4475-g2")]
+#[cfg(any(
+    feature = "platform-fiberhome-an4475-g2",
+    feature = "platform-tianyi-tyfza1"
+))]
 mod segmented;
 pub(super) use poll::start;
 
@@ -114,7 +117,10 @@ pub(crate) struct Collector {
     inventory: Option<inventory::InventorySample>,
     fec: fec::Poll,
     fec_generation: u64,
-    #[cfg(feature = "platform-fiberhome-an4475-g2")]
+    #[cfg(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    ))]
     upload: Option<segmented::Upload>,
 }
 
@@ -135,7 +141,10 @@ impl Collector {
             inventory: None,
             fec: fec::Poll::default(),
             fec_generation: crate::optical::fec_generation(),
-            #[cfg(feature = "platform-fiberhome-an4475-g2")]
+            #[cfg(any(
+                feature = "platform-fiberhome-an4475-g2",
+                feature = "platform-tianyi-tyfza1"
+            ))]
             upload: None,
         }
     }
@@ -146,17 +155,26 @@ impl Collector {
 
     /// Limit automatic polling on platforms whose port liveness must be checked
     /// by the same serialized worker. Explicit MIB diagnostics remain separate.
-    #[cfg(feature = "platform-fiberhome-an4475-g2")]
+    #[cfg(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    ))]
     pub fn refresh_bounded(&mut self, deadline: Instant) -> bool {
         self.refresh_inner(Some(deadline))
     }
 
-    #[cfg(feature = "platform-fiberhome-an4475-g2")]
+    #[cfg(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    ))]
     pub fn interrupt_upload(&mut self) {
         self.upload = None;
     }
 
-    #[cfg(feature = "platform-fiberhome-an4475-g2")]
+    #[cfg(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    ))]
     pub fn upload_pending(&self) -> bool {
         self.upload.is_some()
     }
@@ -172,7 +190,10 @@ impl Collector {
                 .is_none_or(|sample| sample.refresh_due(inventory_interval))
         {
             let started = Instant::now();
-            #[cfg(feature = "platform-fiberhome-an4475-g2")]
+            #[cfg(any(
+                feature = "platform-fiberhome-an4475-g2",
+                feature = "platform-tianyi-tyfza1"
+            ))]
             let result = if let Some(outer) = deadline {
                 self.segmented_upload(outer.min(started + Duration::from_secs(4)))
             } else {
@@ -186,7 +207,10 @@ impl Collector {
                     None,
                 ))
             };
-            #[cfg(not(feature = "platform-fiberhome-an4475-g2"))]
+            #[cfg(not(any(
+                feature = "platform-fiberhome-an4475-g2",
+                feature = "platform-tianyi-tyfza1"
+            )))]
             let result = Some(super::inventory::read_owned(
                 self.platform,
                 self.id,
@@ -304,7 +328,10 @@ impl Collector {
         responsive
     }
 
-    #[cfg(feature = "platform-fiberhome-an4475-g2")]
+    #[cfg(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    ))]
     fn segmented_upload(
         &mut self,
         deadline: Instant,

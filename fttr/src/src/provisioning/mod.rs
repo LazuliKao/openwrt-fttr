@@ -6,7 +6,10 @@
 //! provides persistence mechanics without choosing formats or retry behavior.
 pub(crate) use crate::bootstrap;
 mod config;
-#[cfg(feature = "platform-fiberhome-an4475-g2")]
+#[cfg(any(
+    feature = "platform-fiberhome-an4475-g2",
+    feature = "platform-tianyi-tyfza1"
+))]
 pub(crate) use config::load as load_config;
 pub(crate) mod command;
 pub(crate) mod controller;

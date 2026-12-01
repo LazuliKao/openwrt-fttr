@@ -75,19 +75,13 @@ mod tests {
     }
 
     #[test]
-    fn unresearched_platforms_have_no_guessed_runtime_identifiers() {
-        for descriptor in [Tyfza1::DESCRIPTOR] {
-            assert!(descriptor.device_tree_compatibles.is_empty());
-            assert!(descriptor.board_names.is_empty());
-            assert_eq!(
-                descriptor.identification,
-                IdentificationStatus::PendingHardwareEvidence
-            );
-            assert_eq!(
-                descriptor.implementation,
-                PlatformImplementation::CompileableStub
-            );
-        }
+    fn tianyi_tyfza1_descriptor_matches_verified_dts_identity() {
+        let descriptor = Tyfza1::DESCRIPTOR;
+        assert_eq!(descriptor.id, PlatformId::TianyiTyfza1);
+        assert_eq!(descriptor.device_tree_compatibles, &["tianyi,tyfza1-2p5g"]);
+        assert_eq!(descriptor.board_names, &["tianyi,tyfza1-2p5g"]);
+        assert_eq!(descriptor.identification, IdentificationStatus::Verified);
+        assert_eq!(descriptor.implementation, PlatformImplementation::Runtime);
     }
 
     #[test]

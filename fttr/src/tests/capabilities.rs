@@ -53,7 +53,8 @@ fn capabilities_offline_queries_agree_without_controller_initialization() {
             cli["pages"][page],
             cfg!(any(
                 feature = "platform-h3c-hm2004-du",
-                feature = "platform-fiberhome-an4475-g2"
+                feature = "platform-fiberhome-an4475-g2",
+                feature = "platform-tianyi-tyfza1"
             ))
         );
     }

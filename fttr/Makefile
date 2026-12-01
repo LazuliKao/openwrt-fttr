@@ -18,7 +18,7 @@ define Package/openwrt-fttr
   CATEGORY:=Network
   SUBMENU:=PON
   TITLE:=OpenWrt FTTR controller and device management tools
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +FTTR_PLATFORM_H3C_HM2004_DU:kmod-h3c-fmcs +FTTR_PLATFORM_FIBERHOME_AN4475_G2:kmod-fiberhome-fsl +FTTR_PLATFORM_FIBERHOME_AN4475_G2:ip-full +FTTR_NPU&&FTTR_PLATFORM_H3C_HM2004_DU:airoha-en7581-npu-firmware +FTTR_NPU&&FTTR_PLATFORM_FIBERHOME_AN4475_G2:airoha-en7581-mt7996-npu-firmware +libuci +uci +ubus +firewall4 +dnsmasq
+  DEPENDS:=$(RUST_ARCH_DEPENDS) +FTTR_PLATFORM_H3C_HM2004_DU:kmod-h3c-fmcs +FTTR_PLATFORM_FIBERHOME_AN4475_G2:kmod-fiberhome-fsl +FTTR_PLATFORM_FIBERHOME_AN4475_G2:ip-full +FTTR_PLATFORM_TIANYI_TYFZA1:kmod-tyfza1-cane-fpga +FTTR_PLATFORM_TIANYI_TYFZA1:ip-full +FTTR_NPU&&FTTR_PLATFORM_H3C_HM2004_DU:airoha-en7581-npu-firmware +FTTR_NPU&&FTTR_PLATFORM_FIBERHOME_AN4475_G2:airoha-en7581-mt7996-npu-firmware +libuci +uci +ubus +firewall4 +dnsmasq
 endef
 
 define Package/openwrt-fttr/description
@@ -30,14 +30,16 @@ define Package/openwrt-fttr/config
   config FTTR_PLATFORM_H3C_HM2004_DU
     bool "Compile H3C HM2004-DU platform backend"
     depends on PACKAGE_openwrt-fttr
+    default n if TARGET_rtl9617c
     default y
   config FTTR_PLATFORM_FIBERHOME_AN4475_G2
     bool "Compile FiberHome AN4475-G2 platform backend"
     depends on PACKAGE_openwrt-fttr
     default n
   config FTTR_PLATFORM_TIANYI_TYFZA1
-    bool "Compile Tianyi TYFZA1 platform stub (hardware support pending)"
+    bool "Compile Tianyi TYFZA1 platform backend (Cane 2.5G FPGA)"
     depends on PACKAGE_openwrt-fttr
+    default y if TARGET_rtl9617c
     default n
   config FTTR_DEVICE_HL202
     bool "Compile HL202-DU-C adapter (verified business and MQTT commands)"

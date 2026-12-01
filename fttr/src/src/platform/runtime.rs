@@ -341,6 +341,27 @@ mod tests {
     }
 
     #[test]
+    fn exact_tianyi_tyfza1_identity_selects_runtime_and_rejects_generic_soc() {
+        let id = PlatformId::TianyiTyfza1;
+        let expected = if cfg!(feature = "platform-tianyi-tyfza1") {
+            Ok(id)
+        } else {
+            Err(SelectionError::PlatformNotCompiled(id))
+        };
+        assert_eq!(
+            identify_from_values(
+                Some("tianyi,tyfza1-2p5g"),
+                b"tianyi,tyfza1-2p5g\0realtek,rtl9617c\0",
+            ),
+            expected
+        );
+        assert_eq!(
+            identify_from_values(None, b"realtek,rtl9617c\0"),
+            Err(SelectionError::UnknownPlatform)
+        );
+    }
+
+    #[test]
     fn info_report_contains_only_platform_metadata_and_readiness() {
         let report: serde_json::Value = serde_json::from_str(&report_json()).unwrap();
         assert_eq!(report["schema_version"], 1);

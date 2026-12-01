@@ -1,0 +1,302 @@
+//! Tianyi TYFZA1 Cane 2.5G FPGA & UX3326S hardware diagnostics.
+use super::{
+    fpga::{
+        self, CaneBus, CaneDevice, CaneOlt, EXPECTED_VERSION, REG_DS_GEM_BASE, REG_GPON_CTRL,
+        REG_LED_CTRL, REG_MODE, REG_OMCI_MODE, REG_PLOAM_RX_PTR, REG_SLOT_DBA_BASE,
+        REG_SLOT_STATE_BASE, REG_TX_DISABLE, REG_US_GEM_BASE, REG_VERSION, REG_XGMAC_CTRL,
+        STATUS_DONE,
+    },
+    optical,
+};
+use crate::platform::{backend::PlatformDiagnostics, diagnostics::BosaCalibrationEvidence};
+use fttr_api::{FpgaCounterDescriptor, FpgaDiagnosticRequest, FpgaGrant, FpgaOnu, FpgaSnapshot};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::Path,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) struct Tyfza1Diagnostics;
+
+impl PlatformDiagnostics for Tyfza1Diagnostics {
+    fn read_fpga_reg(&self, address: u32) -> io::Result<u32> {
+        let mut dev = CaneDevice::open()?;
+        dev.read_reg(address)
+    }
+
+    fn write_fpga_reg(&self, address: u32, value: u32) -> io::Result<()> {
+        let mut dev = CaneDevice::open()?;
+        dev.write_reg(address, value)
+    }
+
+    fn read_bosa_reg(&self, address: u32) -> io::Result<u32> {
+        let reg = u8::try_from(address).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UX3326S register address must be within 0..=0xff",
+            )
+        })?;
+        let mut olt = CaneOlt::new(CaneDevice::open()?);
+        optical::ux3326s_read_reg(&mut olt, reg).map(u32::from)
+    }
+
+    fn write_bosa_reg(&self, address: u32, value: u32) -> io::Result<()> {
+        let reg = u8::try_from(address).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UX3326S register address must be within 0..=0xff",
+            )
+        })?;
+        let val = u8::try_from(value).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UX3326S register value must be within 0..=0xff",
+            )
+        })?;
+        let mut olt = CaneOlt::new(CaneDevice::open()?);
+        optical::ux3326s_write_reg(&mut olt, reg, val)
+    }
+
+    fn load_bitstream(&self, path: &Path) -> io::Result<()> {
+        let mut dev = CaneDevice::open()?;
+        let end = dev.load_bitstream_path(path, true)?;
+        if end.fpga_version != EXPECTED_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Cane FPGA loaded {} bytes but read version 0x{:08x} (expected 0x{EXPECTED_VERSION:08x})",
+                    end.bytes_loaded, end.fpga_version
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn firmware_status(&self) -> String {
+        match CaneDevice::open().and_then(|dev| dev.status()) {
+            Ok(st) if (st.flags & STATUS_DONE) != 0 && st.fpga_version == EXPECTED_VERSION => {
+                format!("ready (0x{:08x})", st.fpga_version)
+            }
+            Ok(st) if (st.flags & STATUS_DONE) != 0 => {
+                format!("loaded_unverified (0x{:08x})", st.fpga_version)
+            }
+            Ok(_) => "not_loaded".into(),
+            Err(error) => format!("unavailable ({error})"),
+        }
+    }
+
+    fn fpga_diag(&self, args: &[String]) -> io::Result<()> {
+        let mut onu_id = None;
+        let mut is_json = false;
+        let mut offline = false;
+        for arg in args {
+            match arg.as_str() {
+                "--json" | "-j" => is_json = true,
+                "--offline" => offline = true,
+                "all" => onu_id = None,
+                other => {
+                    if let Ok(id) = other.parse::<u8>() {
+                        onu_id = Some(id);
+                    }
+                }
+            }
+        }
+        let req = FpgaDiagnosticRequest { onu_id };
+        let snapshot = if offline {
+            let mut olt = CaneOlt::new(CaneDevice::open()?);
+            read_fpga_snapshot(&req, &mut olt)?
+        } else {
+            let command = format!("FPGA_DIAG {}", serde_json::to_string(&req)?);
+            let response = crate::ipc::send_ipc_command(&command)?;
+            let value: serde_json::Value = serde_json::from_str(&response)?;
+            if let Some(error) = value.get("error") {
+                return Err(io::Error::other(format!("FPGA diagnostic IPC: {error}")));
+            }
+            serde_json::from_value(value).map_err(io::Error::other)?
+        };
+        if is_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&snapshot).unwrap_or_default()
+            );
+        } else {
+            println!(
+                "Cane 2.5G FPGA Diagnostic (read {} us, slots: {})",
+                snapshot.read_duration_us,
+                snapshot.onus.len()
+            );
+            for (k, v) in &snapshot.raw_registers {
+                println!("  {k:<18} = 0x{v:08x} ({v})");
+            }
+            for onu in &snapshot.onus {
+                println!(
+                    "  slot {:02}: mgmt=0x{:08x} biz=0x{:08x} status_lo=0x{:04x} eqd_lo=0x{:04x}",
+                    onu.slot,
+                    onu.management.bandwidth_raw,
+                    onu.business.bandwidth_raw,
+                    onu.lob,
+                    onu.bip
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn set_optical_tx_enable(&self, enabled: bool) -> io::Result<()> {
+        let mut olt = CaneOlt::new(CaneDevice::open()?);
+        olt.set_tx_enabled(enabled)
+    }
+
+    fn get_optical_tx_enable(&self) -> io::Result<bool> {
+        let mut olt = CaneOlt::new(CaneDevice::open()?);
+        olt.is_tx_enabled()
+    }
+
+    fn calibrate_bosa(&self, source: &Path, offset: u64) -> io::Result<BosaCalibrationEvidence> {
+        let blob = optical::load_calibration_file(source, offset)?;
+        let mut olt = CaneOlt::new(CaneDevice::open()?);
+        olt.set_tx_enabled(false)?;
+        let _receipt = optical::program_calibration(&mut olt, &blob, || Ok(()))?;
+        Ok(BosaCalibrationEvidence {
+            chip_id: 0x26,
+            page: 0,
+            table_bytes: blob.raw.len(),
+        })
+    }
+}
+
+/// Reads a live Cane 2.5G FPGA register & per-slot snapshot without modifying
+/// any clear-on-read counters.
+pub(crate) fn read_fpga_snapshot<B: CaneBus>(
+    request: &FpgaDiagnosticRequest,
+    olt: &mut CaneOlt<B>,
+) -> io::Result<FpgaSnapshot> {
+    let slots = request.slots()?;
+    let started = Instant::now();
+    let started_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let mut raw_registers = BTreeMap::new();
+    let global_regs = [
+        ("fpga_version", REG_VERSION),
+        ("fpga_mode", REG_MODE),
+        ("tx_disable", REG_TX_DISABLE),
+        ("led_ctrl", REG_LED_CTRL),
+        ("xgmac_ctrl", REG_XGMAC_CTRL),
+        ("omci_mode", REG_OMCI_MODE),
+        ("gpon_ctrl", REG_GPON_CTRL),
+        ("ploam_rx_ptr", REG_PLOAM_RX_PTR),
+        ("pon_serdes_sts", 0x00c0_c5c0),
+    ];
+    for (name, addr) in global_regs {
+        raw_registers.insert(name.into(), olt.read_reg(addr)?);
+    }
+
+    let mut counters = BTreeMap::new();
+    let mut counter_descriptors = Vec::new();
+    let mut onus = Vec::with_capacity(slots.len());
+
+    for slot in slots {
+        let st_base = REG_SLOT_STATE_BASE + u32::from(slot) * 4;
+        let up_st = olt.read_reg(st_base + 3)?;
+        let eqd = olt.read_reg(st_base + 2)?;
+        let dba_base = REG_SLOT_DBA_BASE + (u32::from(slot) << 5);
+        let mgmt_raw = olt.read_reg(dba_base)?;
+        let biz_raw = olt.read_reg(dba_base + 4)?;
+        let (ds_gem, us_gem) = olt.read_slot_gem_diag(slot)?;
+
+        let ds_key = format!("slot_{slot:02}_ds_gem");
+        let us_key = format!("slot_{slot:02}_us_gem");
+        counters.insert(ds_key.clone(), ds_gem);
+        counters.insert(us_key.clone(), us_gem);
+        counter_descriptors.push(FpgaCounterDescriptor {
+            key: ds_key,
+            label: format!("Slot {slot} DS GEM"),
+            group: "gem".into(),
+            address: format!("0x{:05x}", REG_DS_GEM_BASE + u32::from(slot)),
+            width_bits: 32,
+            scope: format!("slot:{slot}"),
+        });
+        counter_descriptors.push(FpgaCounterDescriptor {
+            key: us_key,
+            label: format!("Slot {slot} US GEM"),
+            group: "gem".into(),
+            address: format!("0x{:05x}", REG_US_GEM_BASE + u32::from(slot)),
+            width_bits: 32,
+            scope: format!("slot:{slot}"),
+        });
+
+        onus.push(FpgaOnu {
+            slot,
+            generation: None,
+            lob: (up_st & 0xffff) as u16,
+            bip: (eqd & 0xffff) as u16,
+            management: FpgaGrant {
+                bandwidth_raw: mgmt_raw,
+                control_raw: up_st,
+                enabled_bit28: mgmt_raw != 0,
+                bandwidth: mgmt_raw & 0x000f_ffff,
+                weight: 0,
+            },
+            business: FpgaGrant {
+                bandwidth_raw: biz_raw,
+                control_raw: ds_gem,
+                enabled_bit28: biz_raw != 0,
+                bandwidth: biz_raw & 0x000f_ffff,
+                weight: 0,
+            },
+        });
+    }
+
+    let gpon_ctrl = *raw_registers.get("gpon_ctrl").unwrap_or(&0);
+    let version = *raw_registers.get("fpga_version").unwrap_or(&0);
+    let source_sha256 = format!("{:x}", Sha256::digest(version.to_be_bytes()));
+
+    Ok(FpgaSnapshot {
+        schema_version: 2,
+        source_sha256,
+        limitations: "Cane 2.5G FPGA direct/indirect MDIO snapshot; lob holds slot status low 16 bits and bip holds EqD low 16 bits".into(),
+        started_unix_ms,
+        read_duration_us: started.elapsed().as_micros() as u64,
+        started_monotonic_ms: None,
+        daemon_instance: None,
+        hardware_epoch: Some(format!("0x{:08x}", fpga::EXPECTED_VERSION)),
+        main_bandwidth_raw: gpon_ctrl,
+        main_bandwidth_enabled: (gpon_ctrl & 0x4) != 0,
+        onus,
+        counters,
+        counter_descriptors,
+        raw_registers,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::tianyi_tyfza1::fpga::tests::MockCaneBus;
+
+    #[test]
+    fn fpga_snapshot_reads_cane_registers_and_slot_entries() {
+        let mut bus = MockCaneBus::new_ready();
+        bus.regs.insert(REG_GPON_CTRL, 5);
+        bus.regs.insert(REG_SLOT_STATE_BASE + 3, 3);
+        bus.regs.insert(REG_SLOT_DBA_BASE, 0x003c_003c);
+        bus.regs.insert(REG_SLOT_DBA_BASE + 4, 0x0000_4bf0);
+        bus.regs.insert(REG_DS_GEM_BASE, 0x100);
+        bus.regs.insert(REG_US_GEM_BASE, 0x200);
+
+        let mut olt = CaneOlt::new(bus);
+        let snap = read_fpga_snapshot(&FpgaDiagnosticRequest { onu_id: Some(0) }, &mut olt).unwrap();
+        assert_eq!(snap.schema_version, 2);
+        assert!(snap.main_bandwidth_enabled);
+        assert_eq!(snap.onus.len(), 1);
+        assert_eq!(snap.onus[0].management.bandwidth_raw, 0x003c_003c);
+        assert_eq!(snap.onus[0].business.bandwidth_raw, 0x0000_4bf0);
+        assert_eq!(snap.counters.get("slot_00_ds_gem"), Some(&0x100));
+        assert_eq!(snap.counters.get("slot_00_us_gem"), Some(&0x200));
+    }
+}
