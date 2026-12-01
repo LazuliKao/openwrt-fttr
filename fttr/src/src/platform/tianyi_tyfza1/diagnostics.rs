@@ -181,8 +181,16 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
         .as_millis() as u64;
 
     let mut raw_registers = BTreeMap::new();
-    let global_regs = [
-        ("fpga_version", REG_VERSION),
+    let version = olt.read_reg(REG_VERSION)?;
+    raw_registers.insert("fpga_version".into(), version);
+    let pango_gen1 = is_pango_gen1_version(version);
+    let generation = if pango_gen1 {
+        super::fpga::FpgaGeneration::PangoGen1
+    } else {
+        super::fpga::FpgaGeneration::CaneGen2
+    };
+
+    let base_regs = [
         ("fpga_device", REG_FPGA_DEVICE),
         ("fpga_mode", REG_MODE),
         ("tx_disable", REG_TX_DISABLE),
@@ -192,19 +200,19 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
         ("omci_mode", REG_OMCI_MODE),
         ("gpon_ctrl", REG_GPON_CTRL),
         ("ploam_rx_ptr", REG_PLOAM_RX_PTR),
-        ("wtg_serdes_sts", 0x00c0_8008),
-        ("pon_serdes_sts", 0x00c0_c5c0),
     ];
-    for (name, addr) in global_regs {
+    for (name, addr) in base_regs {
         raw_registers.insert(name.into(), olt.read_reg(addr)?);
     }
-    let version = *raw_registers.get("fpga_version").unwrap_or(&0);
-    let pango_gen1 = is_pango_gen1_version(version);
-    let generation = if pango_gen1 {
-        super::fpga::FpgaGeneration::PangoGen1
-    } else {
-        super::fpga::FpgaGeneration::CaneGen2
-    };
+    if !pango_gen1 {
+        // Cane Gen2 APB SerDes status window (unmapped on Pango P2GL Gen1).
+        for (name, addr) in [
+            ("wtg_serdes_sts", 0x00c0_8008),
+            ("pon_serdes_sts", 0x00c0_c5c0),
+        ] {
+            raw_registers.insert(name.into(), olt.read_reg(addr)?);
+        }
+    }
 
     let mut counters = BTreeMap::new();
     let mut counter_descriptors = Vec::new();
@@ -226,13 +234,17 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
 
         let ds_key = format!("slot_{slot:02}_ds_gem");
         let us_key = format!("slot_{slot:02}_us_gem");
+        let ds_addr = format!("0x{:08x}", REG_DS_GEM_BASE + u32::from(hw_slot));
+        let us_addr = format!("0x{:08x}", REG_US_GEM_BASE + u32::from(hw_slot));
         counters.insert(ds_key.clone(), ds_gem);
         counters.insert(us_key.clone(), us_gem);
+        raw_registers.insert(ds_addr.clone(), ds_gem);
+        raw_registers.insert(us_addr.clone(), us_gem);
         counter_descriptors.push(FpgaCounterDescriptor {
             key: ds_key,
             label: format!("Slot {slot} DS GEM"),
             group: "gem".into(),
-            address: format!("0x{:05x}", REG_DS_GEM_BASE + u32::from(hw_slot)),
+            address: ds_addr,
             width_bits: 32,
             scope: format!("slot:{slot}"),
         });
@@ -240,15 +252,20 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
             key: us_key,
             label: format!("Slot {slot} US GEM"),
             group: "gem".into(),
-            address: format!("0x{:05x}", REG_US_GEM_BASE + u32::from(hw_slot)),
+            address: us_addr,
             width_bits: 32,
             scope: format!("slot:{slot}"),
         });
 
+        let status_word = if pango_gen1 {
+            ((up_st >> 16) & 0xffff) as u16
+        } else {
+            (up_st & 0xffff) as u16
+        };
         onus.push(FpgaOnu {
             slot,
             generation: None,
-            lob: (up_st & 0xffff) as u16,
+            lob: status_word,
             bip: (eqd & 0xffff) as u16,
             management: FpgaGrant {
                 bandwidth_raw: mgmt_raw,
@@ -268,20 +285,29 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
     }
 
     let gpon_ctrl = *raw_registers.get("gpon_ctrl").unwrap_or(&0);
-    let version = *raw_registers.get("fpga_version").unwrap_or(&0);
     let source_sha256 = format!("{:x}", Sha256::digest(version.to_be_bytes()));
+    let main_bandwidth_enabled = if pango_gen1 {
+        (gpon_ctrl & 0x3) == 0x3
+    } else {
+        (gpon_ctrl & 0x4) != 0
+    };
+    let limitations = if pango_gen1 {
+        "Pango P2GL Gen1 FPGA direct/indirect MDIO snapshot; lob holds slot status high 16 bits and bip holds EqD low 16 bits"
+    } else {
+        "Cane 2.5G Gen2 FPGA direct/indirect MDIO snapshot; lob holds slot status low 16 bits and bip holds EqD low 16 bits"
+    };
 
     Ok(FpgaSnapshot {
         schema_version: 2,
         source_sha256,
-        limitations: "Cane 2.5G FPGA direct/indirect MDIO snapshot; lob holds slot status low 16 bits and bip holds EqD low 16 bits".into(),
+        limitations: limitations.into(),
         started_unix_ms,
         read_duration_us: started.elapsed().as_micros() as u64,
         started_monotonic_ms: None,
         daemon_instance: None,
         hardware_epoch: Some(format!("0x{version:08x}")),
         main_bandwidth_raw: gpon_ctrl,
-        main_bandwidth_enabled: (gpon_ctrl & 0x4) != 0,
+        main_bandwidth_enabled,
         onus,
         counters,
         counter_descriptors,
@@ -313,5 +339,34 @@ mod tests {
         assert_eq!(snap.onus[0].business.bandwidth_raw, 0x0000_4bf0);
         assert_eq!(snap.counters.get("slot_00_ds_gem"), Some(&0x100));
         assert_eq!(snap.counters.get("slot_00_us_gem"), Some(&0x200));
+    }
+
+    #[test]
+    fn fpga_snapshot_handles_pango_gen1_without_cane_apb_reads() {
+        let mut bus = MockCaneBus::new_ready();
+        bus.regs.insert(REG_VERSION, 0x2309_1441);
+        bus.regs.insert(REG_GPON_CTRL, 0x3);
+        let hw_slot = super::super::fpga::hw_slot_for(
+            super::super::fpga::FpgaGeneration::PangoGen1,
+            0,
+        );
+        bus.regs
+            .insert(REG_SLOT_STATE_BASE + u32::from(hw_slot) * 4 + 3, 0xc03f_0000);
+        bus.regs
+            .insert(REG_SLOT_STATE_BASE + u32::from(hw_slot) * 4 + 2, 0x0953);
+        bus.regs
+            .insert(REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2, 0x0010);
+        bus.regs
+            .insert(REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2 + 1, 0x0200);
+
+        let mut olt = CaneOlt::new(bus);
+        let snap =
+            read_fpga_snapshot(&FpgaDiagnosticRequest { onu_id: Some(0) }, &mut olt).unwrap();
+        assert!(snap.main_bandwidth_enabled);
+        assert!(snap.limitations.contains("Pango P2GL Gen1"));
+        assert!(!snap.raw_registers.contains_key("wtg_serdes_sts"));
+        assert!(!snap.raw_registers.contains_key("pon_serdes_sts"));
+        assert_eq!(snap.onus[0].lob, 0xc03f);
+        assert_eq!(snap.onus[0].bip, 0x0953);
     }
 }

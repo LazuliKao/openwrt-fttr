@@ -94,18 +94,20 @@ pub struct CapabilityPages {
     pub config: bool,
     pub sync: bool,
     pub hardware: bool,
+    pub npu: bool,
     pub calibration: bool,
     pub hl202: bool,
     pub about: bool,
 }
 
 impl CapabilityPages {
-    pub fn entries(self) -> [(&'static str, bool); 7] {
+    pub fn entries(self) -> [(&'static str, bool); 8] {
         [
             ("status", self.status),
             ("config", self.config),
             ("sync", self.sync),
             ("hardware", self.hardware),
+            ("npu", self.npu),
             ("calibration", self.calibration),
             ("hl202", self.hl202),
             ("about", self.about),

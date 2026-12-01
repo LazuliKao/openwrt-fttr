@@ -105,6 +105,7 @@ impl Handlers {
         if let Some(jobs) = self.jobs.snapshot() {
             status.jobs = serde_json::from_value(jobs).ok();
         }
+        status.ipc = Some(crate::controller::ipc_server::metrics::snapshot());
         Ok(status)
     }
 

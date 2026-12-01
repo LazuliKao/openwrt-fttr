@@ -326,6 +326,14 @@ pub(crate) fn settings_from_view(
             }
             if section.kind == "optical" {
                 let key = option.key.as_str();
+                if key == "fpga_ciphertext" {
+                    if option.is_list {
+                        return Err(io::Error::other(
+                            "fttr.optical.fpga_ciphertext must be a single string option",
+                        ));
+                    }
+                    continue;
+                }
                 let value = match (option.is_list, option.value.as_str()) {
                     (false, "1") => true,
                     (false, "0") => false,
@@ -373,6 +381,11 @@ mod tests {
             "config calibration 'calibration'\n option source 'auto'\n option source 'factory'"
         )
         .is_err());
+        let with_cipher = "config optical 'optical'\n option enabled '1'\n option downstream_tx_enabled '1'\n option fec_enabled '0'\n option fpga_ciphertext '00112233445566778899aabbccddeeff'\n";
+        let parsed = super::parse_settings(with_cipher).unwrap();
+        assert!(parsed.enabled);
+        assert!(parsed.downstream_tx_enabled);
+        assert!(!parsed.fec_enabled);
     }
     use super::*;
     #[test]

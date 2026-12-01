@@ -56,6 +56,7 @@ pub fn compiled() -> Capabilities {
         pages: CapabilityPages {
             status: true,
             hardware,
+            npu: offload,
             calibration,
             about: true,
             config: acs || (hl202 && mqtt),
@@ -76,6 +77,52 @@ pub fn publish_menu() -> io::Result<()> {
     publish_menu_at(Path::new("/var/run/fttr-capabilities"), Path::new("/tmp"))
 }
 
+/// Updates a single LuCI menu marker at runtime (for optional device-specific
+/// pages such as `hl202` that should stay hidden until a matching device is
+/// configured or discovered) and invalidates LuCI's menu cache only on change.
+pub fn set_runtime_menu_page(page: &str, visible: bool) -> io::Result<()> {
+    set_runtime_menu_page_at(
+        Path::new("/var/run/fttr-capabilities"),
+        Path::new("/tmp"),
+        page,
+        visible,
+    )
+}
+
+fn invalidate_luci_cache(cache_directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(cache_directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("luci-indexcache.") && name.ends_with(".json") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn set_runtime_menu_page_at(
+    directory: &Path,
+    cache_directory: &Path,
+    page: &str,
+    visible: bool,
+) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let path = directory.join(page);
+    let mut changed = false;
+    if visible && !path.is_file() {
+        fs::write(&path, b"")?;
+        changed = true;
+    } else if !visible && path.exists() {
+        fs::remove_file(&path)?;
+        changed = true;
+    }
+    if changed {
+        invalidate_luci_cache(cache_directory)?;
+    }
+    Ok(())
+}
+
 fn publish_menu_at(directory: &Path, cache_directory: &Path) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let mut changed = false;
@@ -90,14 +137,7 @@ fn publish_menu_at(directory: &Path, cache_directory: &Path) -> io::Result<()> {
         }
     }
     if changed {
-        for entry in fs::read_dir(cache_directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("luci-indexcache.") && name.ends_with(".json") {
-                fs::remove_file(entry.path())?;
-            }
-        }
+        invalidate_luci_cache(cache_directory)?;
     }
     Ok(())
 }

@@ -87,6 +87,7 @@ struct PortCounters {
 struct StatusSample {
     at: Option<Instant>,
     tx_enabled: Option<bool>,
+    offload: DataPathOffloadStatus,
     ports: BTreeMap<u8, PortCounters>,
 }
 
@@ -894,8 +895,89 @@ fn counter_rate_kbps(prev: Option<&PortCounters>, cur: Option<u64>, now: Instant
     Some(((cur_val - prev_val) as f64 * 8.0) / (elapsed * 1000.0))
 }
 
+fn parse_rtl9617c_fe_state(
+    state_text: &str,
+    flows_text: Option<&str>,
+    l2fe_bridge_param: Option<&str>,
+) -> DataPathOffloadStatus {
+    let mut kv = BTreeMap::new();
+    for token in state_text.split_whitespace() {
+        if let Some((k, v)) = token.split_once('=') {
+            kv.insert(k, v);
+        }
+    }
+    let u = |key: &str| kv.get(key).and_then(|v| v.parse::<u64>().ok());
+    let available = u("available").unwrap_or(0) != 0;
+    let enabled = u("enabled").unwrap_or(0) != 0;
+    let prepared = u("prepared").unwrap_or(0) != 0;
+    let bridge_flows = u("bridge_flows").unwrap_or(0);
+    let l2fe_bridge = l2fe_bridge_param
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("y") || v.eq_ignore_ascii_case("true"));
+    let fttr_hw_flows = flows_text.map(|text| {
+        text.lines()
+            .filter(|line| {
+                line.contains(" in=fttr") || line.contains(" out=fttr")
+            })
+            .count()
+    });
+    DataPathOffloadStatus {
+        enabled: Some(available && enabled),
+        routed_enabled: Some(available && enabled && prepared),
+        bridge_enabled: Some(l2fe_bridge || bridge_flows > 0),
+        engine_attached: Some(available && prepared),
+        forwarding_verified: fttr_hw_flows.map(|count| count > 0),
+    }
+}
+
+fn read_rtl9617c_offload_status() -> DataPathOffloadStatus {
+    let state_text = fs::read_to_string("/sys/kernel/debug/4f4300000.ethernet/state")
+        .or_else(|_| fs::read_to_string("/sys/bus/platform/devices/4f5500000.pon/fe"));
+    let Ok(state_text) = state_text else {
+        return DataPathOffloadStatus::default();
+    };
+    let flows_text = fs::read_to_string("/sys/kernel/debug/4f4300000.ethernet/flows").ok();
+    let l2fe_bridge = fs::read_to_string("/sys/module/rtl9617c_ni/parameters/l2fe_bridge").ok();
+    parse_rtl9617c_fe_state(
+        &state_text,
+        flows_text.as_deref(),
+        l2fe_bridge.as_deref(),
+    )
+}
+
+fn hl202_page_needed(pon_engine: &Mutex<PonEngine>) -> bool {
+    if !cfg!(all(feature = "device-hl202", feature = "mqtt")) {
+        return false;
+    }
+    let online_hl202 = pon_engine
+        .lock()
+        .map(|engine| {
+            engine.active_onus.iter().any(|onu| {
+                onu.vendor_id == *b"H3CT" || onu.model.starts_with("HL202")
+            })
+        })
+        .unwrap_or(false);
+    if online_hl202 {
+        return true;
+    }
+    let snap = crate::provisioning::snapshot();
+    snap.get("devices")
+        .and_then(|v| v.as_array())
+        .is_some_and(|devices| {
+            devices.iter().any(|d| {
+                d.get("omci_adapter").and_then(|v| v.as_str()) == Some("hl202")
+                    || d.get("bootstrap_adapter").and_then(|v| v.as_str()) == Some("hl202-mqtt-acs")
+                    || d.get("provisioning_adapter").and_then(|v| v.as_str()) == Some("hl202-mqtt")
+                    || d.get("optical_sn")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|sn| sn.starts_with("H3CT"))
+            })
+        })
+}
+
 fn refresh_status_sample() {
     let tx_enabled = with_olt(|olt| olt.is_tx_enabled()).ok();
+    let offload = read_rtl9617c_offload_status();
     let live: Vec<(u8, LiveSlot)> = runtime_state()
         .live_slots
         .lock()
@@ -910,7 +992,7 @@ fn refresh_status_sample() {
     let mut ports = BTreeMap::new();
     let now = Instant::now();
     for (id, slot) in live {
-        let Some(iface) = RESOURCES.interface(id) else {
+        let Some(iface) = super::active_resources().interface(id) else {
             continue;
         };
         let base = Path::new("/sys/class/net").join(iface).join("statistics");
@@ -925,6 +1007,18 @@ fn refresh_status_sample() {
         let mut measurements = Measurements::new();
         measurements.insert("tx_bytes".into(), tx_ev);
         measurements.insert("rx_bytes".into(), rx_ev);
+        if let Some(rate) = tx_kbps {
+            measurements.insert(
+                "current_tx_kbps".into(),
+                MeasurementEvidence::observed("Linux sysfs delta", "kbps", format!("{rate:.2}")),
+            );
+        }
+        if let Some(rate) = rx_kbps {
+            measurements.insert(
+                "current_rx_kbps".into(),
+                MeasurementEvidence::observed("Linux sysfs delta", "kbps", format!("{rate:.2}")),
+            );
+        }
         ports.insert(
             id,
             PortCounters {
@@ -944,6 +1038,7 @@ fn refresh_status_sample() {
         *guard = Arc::new(StatusSample {
             at: Some(now),
             tx_enabled,
+            offload,
             ports,
         });
     }
@@ -978,9 +1073,20 @@ fn data_path(
             MeasurementEvidence::unavailable("Linux sysfs", "bytes", "sample_pending"),
         );
     }
+    let gem_ports = inventory
+        .as_ref()
+        .map(|inv| {
+            inv.gem_ports
+                .iter()
+                .filter_map(|g| g.port_id)
+                .collect::<Vec<_>>()
+        })
+        .filter(|ports| !ports.is_empty())
+        .or_else(|| res.map(|r| vec![r.gem_id]));
+    let offload = sample.map(|s| s.offload.clone()).unwrap_or_default();
     DataPathStatus {
         interface: iface,
-        gem_ports: res.map(|r| vec![r.gem_id]),
+        gem_ports,
         vlan_id,
         onu_inventory: inventory,
         tx_bytes: port.and_then(|p| p.tx),
@@ -989,7 +1095,7 @@ fn data_path(
         current_rx_kbps: port.and_then(|p| p.rx_kbps),
         olt_channel_gem: res.map(|r| r.gem_id),
         forwarding_verified: Some(port.is_some()),
-        offload: DataPathOffloadStatus::default(),
+        offload,
         measurements,
     }
 }
@@ -1346,6 +1452,7 @@ async fn run_async(platform: PlatformContext) {
     let pon_engine = Arc::new(Mutex::new(PonEngine::new(platform.resources())));
     service::init_pon_engine(pon_engine.clone());
     crate::provisioning::start(pon_engine.clone());
+    let _ = crate::capabilities::set_runtime_menu_page("hl202", hl202_page_needed(&pon_engine));
 
     let hardware_ready = Arc::new(AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -1476,6 +1583,10 @@ async fn run_async(platform: PlatformContext) {
 
                 if Instant::now() >= next_ddm_sample {
                     let _ = with_olt(|olt| optical::read_raw_ddm(olt).map(|_| ()));
+                    let _ = crate::capabilities::set_runtime_menu_page(
+                        "hl202",
+                        hl202_page_needed(&pon_engine_loop),
+                    );
                     next_ddm_sample = Instant::now() + Duration::from_secs(5);
                 }
 
@@ -1549,5 +1660,28 @@ async fn run_async(platform: PlatformContext) {
     drop(lifetime);
     if exit_code != 0 {
         std::process::exit(exit_code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rtl9617c_l3fe_offload_state_and_fttr_flows() {
+        let state = "available=1 enabled=1 prepared=1 pon_attached=1 bindings=6 error=0 flows=2 hash_entries=65536 counter_slots=32 counted_flows=2 activity_flows=1 installs=10 deletes=8 rejected=0 bridge_flows=1";
+        let flows = "ipv4 cookie=1 in=fttr0 out=wan hash=10 counter=1 cos=0 cos_set=0 proto=6 packets=100 bytes=12000\n";
+        let status = parse_rtl9617c_fe_state(state, Some(flows), Some("N\n"));
+        assert_eq!(status.enabled, Some(true));
+        assert_eq!(status.routed_enabled, Some(true));
+        assert_eq!(status.bridge_enabled, Some(true));
+        assert_eq!(status.engine_attached, Some(true));
+        assert_eq!(status.forwarding_verified, Some(true));
+
+        let idle_state = "available=1 enabled=1 prepared=1 pon_attached=1 bindings=6 error=0 flows=0 bridge_flows=0";
+        let idle = parse_rtl9617c_fe_state(idle_state, Some(""), Some("N"));
+        assert_eq!(idle.enabled, Some(true));
+        assert_eq!(idle.bridge_enabled, Some(false));
+        assert_eq!(idle.forwarding_verified, Some(false));
     }
 }
