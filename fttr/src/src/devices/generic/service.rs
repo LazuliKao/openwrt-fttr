@@ -4,12 +4,21 @@ use crate::controller::business as me;
 use crate::controller::business::{assign_tcont, create_verified_lenient, verify};
 use crate::platform::{context::PlatformContext, openwrt::onu_lock::lock_onu};
 use crate::pon_engine::omci::attributes::AttributeValue as V;
+use crate::pon_engine::omci::error::is_omci_result;
 use crate::pon_engine::omci::OmciSession;
 use crate::pon_engine::ploam::PloamFrame;
 use std::{
     io,
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
+
+const OMCI_BUSY_RETRY_PAUSE: Duration = Duration::from_secs(2);
+const TCONT_TIMEOUT_RETRIES: usize = 3;
+const PROFILE_TIMEOUT_RETRIES: usize = 2;
 
 pub fn configure(
     platform: PlatformContext,
@@ -50,9 +59,15 @@ fn configure_with_options(
     let _lock = lock_onu(id)?;
     let mut session = OmciSession::new(platform.transport(id)?);
     session.guard_registration(move || crate::controller::service::operation_confirmed(id));
-    if let Some(token) = cancellation {
+    if let Some(token) = cancellation.clone() {
         session.cancel_when(token);
     }
+    let still_active = || {
+        !cancellation
+            .as_ref()
+            .is_some_and(|token| token.load(Ordering::Acquire))
+            && crate::controller::service::operation_confirmed(id)
+    };
     let mut lease = platform.management_lease(id)?;
     let _channel = platform.channel(id, 0)?;
     if let Some((management, business)) = floors {
@@ -114,40 +129,65 @@ fn configure_with_options(
         String::from_utf8_lossy(&vendor_bytes)
     );
 
-    // Set ONU-G credential status=1 if supported; ignore if rejected in SN mode
-    let _ = session.set_attributes(256, 0, &[(12, V::number(1))]);
-
-    // T-CONT allocation. Some ONUs refuse to rewrite Alloc-ID; the GEM port can
-    // still be created against the existing T-CONT, so a refusal is not fatal.
-    if let Err(error) = assign_tcont(&mut session, tcont_inst, resources.alloc_id) {
-        println!(
-            "GENERIC_TCONT_ALLOC_SKIPPED instance={tcont_inst:04x} alloc={:04x}: {error}",
-            resources.alloc_id
-        );
+    // Set ONU-G credential status=1 if supported; ignore explicit OMCI rejections
+    // in SN mode, but do not swallow transport timeouts or disconnects.
+    if let Err(error) = retry_on_timeout(
+        &mut session,
+        1,
+        OMCI_BUSY_RETRY_PAUSE,
+        &still_active,
+        |retry, err| {
+            println!("GENERIC_CREDENTIAL_STATUS_RETRY id={id} retry={retry}/1: {err}");
+        },
+        |session| session.set_attributes(256, 0, &[(12, V::number(1))]),
+    ) {
+        if !is_omci_result(&error) {
+            return Err(error);
+        }
     }
 
-    // GAL Ethernet profile (ME 272): reuse a factory profile when present.
-    if let Err(error) = create_verified_lenient(&mut session, 272, 1, &me::gal(), &[1]) {
-        println!("GENERIC_GAL_REUSED instance=0001: {error}");
-    }
+    // T-CONT allocation. Some ONUs (e.g. Lantiq/SPGMAC) actively reject OMCI
+    // writes to Alloc-ID (result=3) because PLOAM Assign_Alloc-ID owns it; only
+    // an explicit OMCI rejection is non-fatal. Cold-boot / fiber-replug OMCI
+    // pauses (TimedOut) must be retried and, if persistent, fail provisioning so
+    // the ONU is never marked Verified with an unassigned T-CONT (Alloc-ID=255).
+    let tcont_assigned = assign_tcont_or_skip(
+        &mut session,
+        tcont_inst,
+        resources.alloc_id,
+        TCONT_TIMEOUT_RETRIES,
+        OMCI_BUSY_RETRY_PAUSE,
+        &still_active,
+    )?;
+
+    // GAL Ethernet profile (ME 272): reuse a factory profile only when the ONU
+    // actively rejects creation/replacement with an OMCI result code.
+    create_profile_or_reuse(
+        &mut session,
+        272,
+        1,
+        &me::gal(),
+        &[1],
+        PROFILE_TIMEOUT_RETRIES,
+        OMCI_BUSY_RETRY_PAUSE,
+        &still_active,
+        "GENERIC_GAL_REUSED",
+    )?;
 
     // MAC Bridge Service Profile (ME 45)
-    let bridge_inst = if session.get(45, 1, 0x8000).is_ok() {
-        1u16
-    } else if session.get(45, 0x200, 0x8000).is_ok() {
-        0x200u16
-    } else {
-        1u16
-    };
-    if let Err(error) = create_verified_lenient(
+    let bridge_inst =
+        probe_bridge_instance(&mut session, PROFILE_TIMEOUT_RETRIES, OMCI_BUSY_RETRY_PAUSE, &still_active)?;
+    create_profile_or_reuse(
         &mut session,
         45,
         bridge_inst,
         &me::bridge_profile(),
         &[1, 2, 3],
-    ) {
-        println!("GENERIC_BRIDGE_PROFILE_REUSED instance={bridge_inst:04x}: {error}");
-    }
+        PROFILE_TIMEOUT_RETRIES,
+        OMCI_BUSY_RETRY_PAUSE,
+        &still_active,
+        "GENERIC_BRIDGE_PROFILE_REUSED",
+    )?;
 
     // GEM Port Network CTP (ME 268) & GEM IW TP (ME 266)
     create_gem_port(&mut session, port, port, tcont_inst, bridge_inst, 1)?;
@@ -176,7 +216,12 @@ fn configure_with_options(
     )?;
 
     // Optional VLAN Tagging Filter Data (ME 84)
-    let _ = create_verified_lenient(&mut session, 84, port, &me::vlan_filter(), &[1, 2]);
+    if let Err(error) = create_verified_lenient(&mut session, 84, port, &me::vlan_filter(), &[1, 2])
+    {
+        if !is_omci_result(&error) {
+            return Err(error);
+        }
+    }
 
     let mut used_port_numbers = inventory.used_port_numbers.clone();
     used_port_numbers.push(ani_port_num);
@@ -247,9 +292,10 @@ fn configure_with_options(
             Ok(()) => {
                 let _ = verify(&mut session, 171, evto_inst, 0x0800, &[1]);
             }
-            Err(error) => {
+            Err(error) if is_omci_result(&error) => {
                 println!("GENERIC_EVTO_DOWNSTREAM_MODE_SKIPPED instance={evto_inst:04x}: {error}")
             }
+            Err(error) => return Err(error),
         }
         if let Some(configure_evto) = configure_evto {
             session.with_timeout(std::time::Duration::from_secs(30), |session| {
@@ -273,6 +319,13 @@ fn configure_with_options(
         }
     }
 
+    if tcont_assigned {
+        session.verify_attributes(
+            262,
+            tcont_inst,
+            &[(1, V::number(resources.alloc_id.into()))],
+        )?;
+    }
     verify(&mut session, 256, 0, 0x8000, &vendor_bytes)?;
     println!(
         "GENERIC_BRIDGE_SERVICE_READBACK_OK gem={port:04x} endpoints={:?}; data evidence still required",
@@ -281,6 +334,150 @@ fn configure_with_options(
     lease.disarm()?;
     println!("GENERIC_LEASE_PERSISTED id={id}");
     Ok(())
+}
+
+fn sleep_while_active(duration: Duration, still_active: impl Fn() -> bool) -> bool {
+    if duration.is_zero() {
+        return still_active();
+    }
+    let step = Duration::from_millis(100);
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if !still_active() {
+            return false;
+        }
+        let chunk = remaining.min(step);
+        std::thread::sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+    still_active()
+}
+
+fn retry_on_timeout<T>(
+    session: &mut OmciSession,
+    max_retries: usize,
+    pause: Duration,
+    still_active: impl Fn() -> bool,
+    mut on_retry: impl FnMut(usize, &io::Error),
+    mut op: impl FnMut(&mut OmciSession) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut retry = 0;
+    loop {
+        match op(session) {
+            Ok(value) => return Ok(value),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && retry < max_retries => {
+                retry += 1;
+                on_retry(retry, &error);
+                if !sleep_while_active(pause, &still_active) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "ONU registration or worker cancelled during OMCI timeout retry",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn assign_tcont_or_skip(
+    session: &mut OmciSession,
+    tcont_inst: u16,
+    alloc_id: u16,
+    max_retries: usize,
+    pause: Duration,
+    still_active: impl Fn() -> bool,
+) -> io::Result<bool> {
+    match retry_on_timeout(
+        session,
+        max_retries,
+        pause,
+        still_active,
+        |retry, err| {
+            println!(
+                "GENERIC_TCONT_ALLOC_RETRY instance={tcont_inst:04x} alloc={alloc_id:04x} retry={retry}/{max_retries}: {err}"
+            );
+        },
+        |session| assign_tcont(session, tcont_inst, alloc_id),
+    ) {
+        Ok(()) => Ok(true),
+        Err(error) if is_omci_result(&error) => {
+            println!(
+                "GENERIC_TCONT_ALLOC_SKIPPED instance={tcont_inst:04x} alloc={alloc_id:04x}: {error}"
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_profile_or_reuse(
+    session: &mut OmciSession,
+    class: u16,
+    instance: u16,
+    attributes: &[(u8, V)],
+    read_indices: &[u8],
+    max_retries: usize,
+    pause: Duration,
+    still_active: impl Fn() -> bool,
+    reused_tag: &str,
+) -> io::Result<()> {
+    match retry_on_timeout(
+        session,
+        max_retries,
+        pause,
+        still_active,
+        |retry, err| {
+            println!(
+                "GENERIC_PROFILE_RETRY class={class} instance={instance:04x} retry={retry}/{max_retries}: {err}"
+            );
+        },
+        |session| create_verified_lenient(session, class, instance, attributes, read_indices),
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) if is_omci_result(&error) => {
+            println!("{reused_tag} instance={instance:04x}: {error}");
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn probe_bridge_instance(
+    session: &mut OmciSession,
+    max_retries: usize,
+    pause: Duration,
+    still_active: impl Fn() -> bool,
+) -> io::Result<u16> {
+    match retry_on_timeout(
+        session,
+        max_retries,
+        pause,
+        &still_active,
+        |retry, err| {
+            println!("GENERIC_BRIDGE_PROBE_RETRY instance=0001 retry={retry}/{max_retries}: {err}");
+        },
+        |session| session.get(45, 1, 0x8000),
+    ) {
+        Ok(_) => return Ok(1),
+        Err(error) if is_omci_result(&error) => {}
+        Err(error) => return Err(error),
+    }
+    match retry_on_timeout(
+        session,
+        max_retries,
+        pause,
+        &still_active,
+        |retry, err| {
+            println!("GENERIC_BRIDGE_PROBE_RETRY instance=0200 retry={retry}/{max_retries}: {err}");
+        },
+        |session| session.get(45, 0x200, 0x8000),
+    ) {
+        Ok(_) => Ok(0x200),
+        Err(error) if is_omci_result(&error) => Ok(1),
+        Err(error) => Err(error),
+    }
 }
 
 /// ME 268 for a third-party ONU. The upstream traffic-management pointer
@@ -351,4 +548,206 @@ fn apply_transparent_evto_table(session: &mut OmciSession, instance: u16) -> io:
         println!("GENERIC_EXISTING_EVTO_PRESERVED instance={instance:04x}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pon_engine::omci::{session::OmciTransport, wire::BaselineFrame};
+    use std::collections::VecDeque;
+
+    struct ScriptedTransport {
+        /// For each TX frame: `Some(Ok(rsp))` replies with `rsp`, `Some(Err(e))` fails `send`,
+        /// `None` drops the request so `OmciSession` hits `TimedOut`.
+        plan: VecDeque<Option<io::Result<Box<dyn Fn(&BaselineFrame) -> BaselineFrame + Send>>>>,
+        pending: VecDeque<BaselineFrame>,
+        sent: usize,
+    }
+
+    impl ScriptedTransport {
+        fn new() -> Self {
+            Self {
+                plan: VecDeque::new(),
+                pending: VecDeque::new(),
+                sent: 0,
+            }
+        }
+        fn push_reply(
+            &mut self,
+            f: impl Fn(&BaselineFrame) -> BaselineFrame + Send + 'static,
+        ) {
+            self.plan.push_back(Some(Ok(Box::new(f))));
+        }
+        fn push_error(&mut self, kind: io::ErrorKind) {
+            self.plan
+                .push_back(Some(Err(io::Error::new(kind, "injected transport error"))));
+        }
+    }
+
+    impl OmciTransport for ScriptedTransport {
+        fn send(&mut self, frame: &BaselineFrame) -> io::Result<()> {
+            self.sent += 1;
+            match self.plan.pop_front() {
+                Some(Some(Ok(build))) => {
+                    self.pending.push_back(build(frame));
+                    Ok(())
+                }
+                Some(Some(Err(err))) => Err(err),
+                Some(None) | None => Err(io::Error::new(io::ErrorKind::TimedOut, "simulated timeout")),
+            }
+        }
+        fn receive(&mut self) -> io::Result<Option<BaselineFrame>> {
+            Ok(self.pending.pop_front())
+        }
+    }
+
+    fn get_tcont_reply(req: &BaselineFrame, alloc: u16) -> BaselineFrame {
+        let mut payload = [0u8; 32];
+        payload[0] = 0; // result = OK
+        payload[1..3].copy_from_slice(&0x8000u16.to_be_bytes());
+        payload[3..5].copy_from_slice(&alloc.to_be_bytes());
+        BaselineFrame::new(req.transaction_id, 0x29, 262, req.instance_id, payload)
+    }
+
+    fn set_reply(req: &BaselineFrame, result: u8) -> BaselineFrame {
+        let mut payload = [0u8; 32];
+        payload[0] = result;
+        BaselineFrame::new(req.transaction_id, 0x28, req.class_id, req.instance_id, payload)
+    }
+
+    #[test]
+    fn tcont_assign_retries_after_cold_start_timeout_and_succeeds() {
+        let mut tr = ScriptedTransport::new();
+        // Round 0: GET 262 sees unassigned 0x00ff, then SET 262 times out (cold-start busy).
+        tr.push_reply(|req| get_tcont_reply(req, 0x00ff));
+        tr.push_error(io::ErrorKind::TimedOut);
+        // Round 1 (retry 1): ONU is ready -> GET 0x00ff -> SET OK -> VERIFY 0x013f.
+        tr.push_reply(|req| get_tcont_reply(req, 0x00ff));
+        tr.push_reply(|req| set_reply(req, 0));
+        tr.push_reply(|req| get_tcont_reply(req, 0x013f));
+
+        let mut session = OmciSession::new(tr);
+        let assigned = assign_tcont_or_skip(
+            &mut session,
+            0x8000,
+            0x013f,
+            2,
+            Duration::ZERO,
+            || true,
+        )
+        .expect("transient timeout must retry and assign T-CONT");
+        assert!(assigned);
+    }
+
+    #[test]
+    fn tcont_assign_does_not_swallow_persistent_timeout() {
+        let mut tr = ScriptedTransport::new();
+        tr.push_error(io::ErrorKind::TimedOut);
+        tr.push_error(io::ErrorKind::TimedOut);
+
+        let mut session = OmciSession::new(tr);
+        let err = assign_tcont_or_skip(
+            &mut session,
+            0x8000,
+            0x013f,
+            1,
+            Duration::ZERO,
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn tcont_assign_skips_immediately_on_explicit_omci_rejection() {
+        let mut tr = ScriptedTransport::new();
+        tr.push_reply(|req| get_tcont_reply(req, 0x00ff));
+        // Lantiq/SPGMAC read-only T-CONT returns OMCI result=3 (parameter error).
+        tr.push_reply(|req| set_reply(req, 3));
+
+        let mut session = OmciSession::new(tr);
+        let assigned = assign_tcont_or_skip(
+            &mut session,
+            0x8000,
+            0x013f,
+            3,
+            Duration::ZERO,
+            || true,
+        )
+        .expect("explicit OMCI result=3 must remain non-fatal");
+        assert!(!assigned);
+    }
+
+    #[test]
+    fn tcont_assign_aborts_retry_when_registration_drops() {
+        let mut tr = ScriptedTransport::new();
+        tr.push_error(io::ErrorKind::TimedOut);
+
+        let mut session = OmciSession::new(tr);
+        let err = assign_tcont_or_skip(
+            &mut session,
+            0x8000,
+            0x013f,
+            3,
+            Duration::from_millis(10),
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn profile_creation_never_misclassifies_timeout_as_reused() {
+        let mut tr = ScriptedTransport::new();
+        tr.push_error(io::ErrorKind::TimedOut);
+        let mut session = OmciSession::new(tr);
+        let err = create_profile_or_reuse(
+            &mut session,
+            272,
+            1,
+            &me::gal(),
+            &[1],
+            0,
+            Duration::ZERO,
+            || true,
+            "GENERIC_GAL_REUSED",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Explicit OMCI rejection (e.g. result=3 on CREATE) is still treated as reused.
+        let mut tr = ScriptedTransport::new();
+        tr.push_reply(|req| {
+            let mut payload = [0u8; 32];
+            payload[0] = 5; // GET -> unknown instance
+            BaselineFrame::new(req.transaction_id, 0x29, 272, 1, payload)
+        });
+        tr.push_reply(|req| {
+            let mut payload = [0u8; 32];
+            payload[0] = 3; // CREATE -> parameter error / rejected
+            BaselineFrame::new(req.transaction_id, 0x24, 272, 1, payload)
+        });
+        let mut session = OmciSession::new(tr);
+        create_profile_or_reuse(
+            &mut session,
+            272,
+            1,
+            &me::gal(),
+            &[1],
+            0,
+            Duration::ZERO,
+            || true,
+            "GENERIC_GAL_REUSED",
+        )
+        .expect("explicit OMCI rejection should reuse factory GAL profile");
+    }
+
+    #[test]
+    fn bridge_probe_propagates_timeout_instead_of_guessing_instance() {
+        let mut tr = ScriptedTransport::new();
+        tr.push_error(io::ErrorKind::TimedOut);
+        let mut session = OmciSession::new(tr);
+        let err = probe_bridge_instance(&mut session, 0, Duration::ZERO, || true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
 }

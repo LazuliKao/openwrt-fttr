@@ -14,6 +14,7 @@ use super::{
 use crate::platform::openwrt::command::run_sync;
 use std::{
     fs, io,
+    os::unix::fs::MetadataExt,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -30,8 +31,33 @@ pub const INNER_MTU: u16 = 1500;
 pub const INNER_CTAG_VID: u16 = 43;
 const PORT_ALIAS: &str = "fttrd:tyfza1-vport";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const FW4_STATE_PATH: &str = "/var/run/fw4.state";
 
 static VPORT_LOCK: Mutex<()> = Mutex::new(());
+static FLOWTABLE_SYNC: Mutex<FlowtableSyncState> = Mutex::new(FlowtableSyncState::Unchecked);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fw4StateStamp {
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlowtableSyncState {
+    Unchecked,
+    PendingConfirm(Option<Fw4StateStamp>),
+    Settled(Option<Fw4StateStamp>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowtableSpec {
+    has_iface: bool,
+    offload: bool,
+    counter: bool,
+    hook_line: String,
+}
 
 fn run_ip_link(args: &[&str]) -> io::Result<()> {
     let mut cmd = vec!["link"];
@@ -98,6 +124,181 @@ pub fn bring_nni_up(stopping: &AtomicBool) -> io::Result<()> {
         io::ErrorKind::TimedOut,
         format!("{NNI_IFACE} carrier did not come up within 5s"),
     ))
+}
+
+fn fw4_state_stamp() -> Option<Fw4StateStamp> {
+    let meta = fs::metadata(FW4_STATE_PATH).ok()?;
+    Some(Fw4StateStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+    })
+}
+
+fn next_flowtable_sync(
+    state: FlowtableSyncState,
+    current: Option<Fw4StateStamp>,
+) -> (bool, FlowtableSyncState) {
+    match state {
+        FlowtableSyncState::Settled(prev) if prev == current => (false, state),
+        FlowtableSyncState::PendingConfirm(prev) if prev == current => {
+            (true, FlowtableSyncState::Settled(current))
+        }
+        _ => (true, FlowtableSyncState::PendingConfirm(current)),
+    }
+}
+
+fn parse_fw4_flowtable(output: &str, iface: &str) -> Option<FlowtableSpec> {
+    let mut in_ft = false;
+    let mut in_devices = false;
+    let mut has_iface = false;
+    let mut offload = false;
+    let mut counter = false;
+    let mut hook_line = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if !in_ft {
+            if line.starts_with("flowtable ft") && line.contains('{') {
+                in_ft = true;
+            }
+            continue;
+        }
+        if !in_devices && line == "}" {
+            break;
+        }
+        if in_devices || line.starts_with("devices") {
+            let chunk = if in_devices {
+                line
+            } else if let Some((_, after_brace)) = line.split_once('{') {
+                in_devices = true;
+                after_brace
+            } else {
+                continue;
+            };
+            let (body, closed) = match chunk.split_once('}') {
+                Some((before, _)) => (before, true),
+                None => (chunk, false),
+            };
+            if body.split([',', ' ', '\t']).any(|tok| {
+                tok.trim_matches(|c: char| matches!(c, '"' | ';' | '{' | '}')) == iface
+            }) {
+                has_iface = true;
+            }
+            if closed {
+                in_devices = false;
+            }
+            continue;
+        }
+        let trimmed = line.trim_end_matches(';').trim();
+        if trimmed.starts_with("hook ")
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
+        {
+            hook_line = Some(trimmed.to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("flags ") {
+            if rest
+                .split([',', ' ', '\t'])
+                .any(|flag| flag.trim() == "offload")
+            {
+                offload = true;
+            }
+        } else if trimmed == "counter" {
+            counter = true;
+        }
+    }
+
+    Some(FlowtableSpec {
+        has_iface,
+        offload,
+        counter,
+        hook_line: hook_line?,
+    })
+}
+
+fn build_add_flowtable_spec(spec: &FlowtableSpec, iface: &str) -> String {
+    let mut parts = vec![
+        spec.hook_line.clone(),
+        format!("devices = {{ {iface} }}"),
+    ];
+    if spec.counter {
+        parts.push("counter".to_string());
+    }
+    if spec.offload {
+        parts.push("flags offload".to_string());
+    }
+    format!("{{ {}; }}", parts.join("; "))
+}
+
+fn sync_nni_flowtable_once() {
+    if !Path::new(&format!("/sys/class/net/{NNI_IFACE}")).exists() {
+        return;
+    }
+    let Ok(listing) = run_sync(
+        "nft",
+        &["list", "flowtable", "inet", "fw4", "ft"],
+        COMMAND_TIMEOUT,
+    ) else {
+        // Flowtable inet fw4 ft is absent (flow_offloading disabled or fw4 not started yet).
+        return;
+    };
+    let Some(spec) = parse_fw4_flowtable(&listing, NNI_IFACE) else {
+        return;
+    };
+    if spec.has_iface {
+        return;
+    }
+    let add_spec = build_add_flowtable_spec(&spec, NNI_IFACE);
+    match run_sync(
+        "nft",
+        &["add", "flowtable", "inet", "fw4", "ft", &add_spec],
+        COMMAND_TIMEOUT,
+    ) {
+        Ok(_) => {
+            let mode = if spec.offload {
+                "RTL9617C hardware offload"
+            } else {
+                "software offload"
+            };
+            println!("[+] Bound {NNI_IFACE} to fw4 flowtable ({mode}).");
+        }
+        Err(error) => {
+            eprintln!("[!] Failed to bind {NNI_IFACE} to fw4 flowtable: {error}");
+        }
+    }
+}
+
+/// Ensures native Port 6 `fttr0` is bound to OpenWrt's `inet fw4 ft` flowtable
+/// when firewall flow offloading is active.
+///
+/// At cold boot `S19firewall` runs before `S80fttr` creates `fttr1..fttr16` and
+/// attaches them to `br-lan`, so `fw4`'s `resolve_lower_devices()` omits `fttr0`
+/// from `flowtable ft`. On RTL9617C, leaving `fttr0` unbound (`port->bindings == 0`)
+/// prevents hardware L2 bridge and L3FE flow offload for `lan <-> fttr` traffic.
+/// Binding `fttr0` additively preserves the existing flowtable flags and active flows.
+pub fn ensure_nni_flowtable_offload() {
+    let stamp = fw4_state_stamp();
+    sync_nni_flowtable_once();
+    let mut guard = FLOWTABLE_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = FlowtableSyncState::PendingConfirm(stamp);
+}
+
+/// Re-checks `inet fw4 ft` only when `/var/run/fw4.state` changes (e.g. after
+/// `fw4 reload` or a `network reload` race before `fttr1..fttr16` re-join `br-lan`).
+/// Steady-state cost is a single `stat(2)` call with zero subprocess spawns.
+pub fn reconcile_nni_flowtable_offload() {
+    let current = fw4_state_stamp();
+    let should_sync = {
+        let mut guard = FLOWTABLE_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+        let (run, next) = next_flowtable_sync(*guard, current);
+        *guard = next;
+        run
+    };
+    if should_sync {
+        sync_nni_flowtable_once();
+    }
 }
 
 fn matching_proc_vlan(vlan: &str, iface: &str, parent: &str, vid: u16) -> bool {
@@ -290,5 +491,103 @@ mod tests {
         assert!(matching_proc_vlan(sample, "fttr1", "fttr0.256", 43));
         assert!(!matching_proc_vlan(sample, "fttr1", "fttr0.257", 43));
         assert!(!matching_proc_vlan(sample, "fttr1", "fttr0.256", 46));
+    }
+
+    #[test]
+    fn fw4_flowtable_parser_detects_missing_nni_and_preserves_flags() {
+        let missing = "\
+table inet fw4 {
+\tflowtable ft {
+\t\thook ingress priority filter
+\t\tdevices = { \"lan1\", \"lan2\", \"lan3\", \"lan4\", \"phy0-ap0\", \"phy1-ap0\" }
+\t\tflags offload
+\t\tcounter
+\t}
+}
+";
+        let spec = parse_fw4_flowtable(missing, "fttr0").expect("valid flowtable");
+        assert!(!spec.has_iface);
+        assert!(spec.offload);
+        assert!(spec.counter);
+        assert_eq!(spec.hook_line, "hook ingress priority filter");
+        assert_eq!(
+            build_add_flowtable_spec(&spec, "fttr0"),
+            "{ hook ingress priority filter; devices = { fttr0 }; counter; flags offload; }"
+        );
+    }
+
+    #[test]
+    fn fw4_flowtable_parser_matches_exact_iface_and_multiline_devices() {
+        let subif_only = "\
+table inet fw4 {
+\tflowtable ft {
+\t\thook ingress priority 0
+\t\tdevices = {
+\t\t\t\"fttr0.256\",
+\t\t\tlan1
+\t\t}
+\t}
+}
+";
+        let spec = parse_fw4_flowtable(subif_only, "fttr0").expect("valid flowtable");
+        assert!(!spec.has_iface);
+        assert!(!spec.offload);
+        assert!(!spec.counter);
+        assert_eq!(
+            build_add_flowtable_spec(&spec, "fttr0"),
+            "{ hook ingress priority 0; devices = { fttr0 }; }"
+        );
+
+        let present = "\
+table inet fw4 {
+\tflowtable ft {
+\t\thook ingress priority filter
+\t\tdevices = { \"fttr0\", \"lan1\" }
+\t\tflags offload
+\t}
+}
+";
+        let spec = parse_fw4_flowtable(present, "fttr0").expect("valid flowtable");
+        assert!(spec.has_iface);
+        assert!(spec.offload);
+        assert!(!spec.counter);
+    }
+
+    #[test]
+    fn fw4_sync_state_machine_confirms_once_then_settles() {
+        let stamp_a = Some(Fw4StateStamp {
+            dev: 1,
+            ino: 100,
+            mtime_sec: 10,
+            mtime_nsec: 0,
+        });
+        let stamp_b = Some(Fw4StateStamp {
+            dev: 1,
+            ino: 101,
+            mtime_sec: 20,
+            mtime_nsec: 0,
+        });
+
+        let (run, state) = next_flowtable_sync(FlowtableSyncState::Unchecked, stamp_a);
+        assert!(run);
+        assert_eq!(state, FlowtableSyncState::PendingConfirm(stamp_a));
+
+        let (run, state) = next_flowtable_sync(state, stamp_a);
+        assert!(run);
+        assert_eq!(state, FlowtableSyncState::Settled(stamp_a));
+
+        // Steady state: zero subprocesses while fw4.state is unchanged.
+        let (run, state) = next_flowtable_sync(state, stamp_a);
+        assert!(!run);
+        assert_eq!(state, FlowtableSyncState::Settled(stamp_a));
+
+        // fw4 reload replaces fw4.state -> triggers immediate check + 1 confirmation tick.
+        let (run, state) = next_flowtable_sync(state, stamp_b);
+        assert!(run);
+        assert_eq!(state, FlowtableSyncState::PendingConfirm(stamp_b));
+
+        let (run, state) = next_flowtable_sync(state, stamp_b);
+        assert!(run);
+        assert_eq!(state, FlowtableSyncState::Settled(stamp_b));
     }
 }

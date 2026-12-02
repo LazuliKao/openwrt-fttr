@@ -42,6 +42,12 @@ pub fn result_code(error: &io::Error) -> Option<u8> {
         .map(|e| e.result)
 }
 
+/// True when the ONU actively replied with a non-zero G.988 OMCI result code
+/// (as opposed to a transport timeout, disconnection, or cancellation).
+pub fn is_omci_result(error: &io::Error) -> bool {
+    result_code(error).is_some()
+}
+
 pub fn is_unknown_instance(error: &io::Error) -> bool {
     error
         .get_ref()

@@ -12,6 +12,7 @@ use crate::controller::business as me;
 use crate::controller::business::{assign_tcont, create_verified_lenient, verify};
 use crate::platform::{context::PlatformContext, openwrt::onu_lock::lock_onu};
 use crate::pon_engine::omci::attributes::AttributeValue as V;
+use crate::pon_engine::omci::error::is_omci_result;
 use crate::pon_engine::omci::OmciSession;
 use crate::pon_engine::ploam::PloamFrame;
 use std::{
@@ -69,16 +70,24 @@ pub fn configure(
 
     // T-CONT allocation to 0x8002
     if let Err(error) = assign_tcont(&mut session, G1612_TCONT, alloc) {
-        println!(
-            "ZTE_G1612_TCONT_ALLOC_SKIPPED instance={G1612_TCONT:04x} alloc={alloc:04x}: {error}"
-        );
+        if is_omci_result(&error) {
+            println!(
+                "ZTE_G1612_TCONT_ALLOC_SKIPPED instance={G1612_TCONT:04x} alloc={alloc:04x}: {error}"
+            );
+        } else {
+            return Err(error);
+        }
     }
 
     // GAL Ethernet profile (ME 272)
     if let Err(error) =
         create_verified_lenient(&mut session, 272, G1612_GAL_PROFILE, &me::gal(), &[1])
     {
-        println!("ZTE_G1612_GAL_REUSED instance={G1612_GAL_PROFILE:04x}: {error}");
+        if is_omci_result(&error) {
+            println!("ZTE_G1612_GAL_REUSED instance={G1612_GAL_PROFILE:04x}: {error}");
+        } else {
+            return Err(error);
+        }
     }
 
     // MAC Bridge Service Profile (ME 45)
@@ -89,7 +98,13 @@ pub fn configure(
         &me::bridge_profile(),
         &[1, 2, 3],
     ) {
-        println!("ZTE_G1612_BRIDGE_PROFILE_REUSED instance={G1612_BRIDGE_PROFILE:04x}: {error}");
+        if is_omci_result(&error) {
+            println!(
+                "ZTE_G1612_BRIDGE_PROFILE_REUSED instance={G1612_BRIDGE_PROFILE:04x}: {error}"
+            );
+        } else {
+            return Err(error);
+        }
     }
 
     // GEM Port Network CTP (ME 268) & GEM IW TP (ME 266)
