@@ -35,7 +35,7 @@ use std::{
     os::unix::net::UnixStream,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         mpsc, Arc, Mutex, OnceLock,
     },
     thread,
@@ -52,6 +52,15 @@ const FACTORY_FPGA_MAX_BYTES: u64 = 0x7e0000;
 const STATUS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const STATUS_MAX_AGE: Duration = Duration::from_secs(4);
 const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const PANEL_LEDS_OFF_FLAG: &str = "/var/run/rtl9617c_leds_off";
+
+const LED_STATE_UNKNOWN: u8 = 0;
+const LED_STATE_OFF: u8 = 1;
+const LED_STATE_ON: u8 = 2;
+
+fn panel_leds_stealth_off() -> bool {
+    Path::new(PANEL_LEDS_OFF_FLAG).exists()
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LiveSlot {
@@ -104,6 +113,7 @@ struct RuntimeState {
     live_slots: Mutex<BTreeMap<u8, LiveSlot>>,
     next_epoch: AtomicU64,
     cleanup_pending: AtomicBool,
+    last_led_state: AtomicU8,
     status: Mutex<Arc<StatusSample>>,
 }
 
@@ -117,8 +127,25 @@ fn runtime_state() -> &'static RuntimeState {
         live_slots: Mutex::new(BTreeMap::new()),
         next_epoch: AtomicU64::new(1),
         cleanup_pending: AtomicBool::new(false),
+        last_led_state: AtomicU8::new(LED_STATE_UNKNOWN),
         status: Mutex::new(Arc::default()),
     })
+}
+
+fn sync_fttr_led(any_o5: bool, force: bool) {
+    let effective_on = any_o5 && !panel_leds_stealth_off();
+    let target = if effective_on {
+        LED_STATE_ON
+    } else {
+        LED_STATE_OFF
+    };
+    let state = runtime_state();
+    if !force && state.last_led_state.load(Ordering::Acquire) == target {
+        return;
+    }
+    if with_olt(|olt| olt.set_led_online(effective_on)).is_ok() {
+        state.last_led_state.store(target, Ordering::Release);
+    }
 }
 
 fn with_olt<T>(f: impl FnOnce(&mut CaneOlt<CaneDevice>) -> io::Result<T>) -> io::Result<T> {
@@ -590,6 +617,9 @@ fn initialize_hardware(
             .map_err(|_| io::Error::other("TYFZA1 OLT mutex poisoned"))?;
         *slot = Some(olt);
     }
+    runtime_state()
+        .last_led_state
+        .store(LED_STATE_UNKNOWN, Ordering::Release);
     let hub = OmciHub::start(
         vport::NNI_IFACE,
         runtime_state().omci_queues.clone(),
@@ -712,7 +742,7 @@ impl OpticalBackend for RuntimeOptics<'_> {
                     errors.push(format!("slot {id} deactivate: {error}"));
                 }
             }
-            let _ = with_olt(|olt| olt.set_led_online(false));
+            sync_fttr_led(false, true);
         }
         if errors.is_empty() {
             if self.ready {
@@ -842,7 +872,7 @@ fn poll_slots_once(
         }
     }
 
-    let _ = with_olt(|olt| olt.set_led_online(any_o5));
+    sync_fttr_led(any_o5, false);
     Ok(())
 }
 

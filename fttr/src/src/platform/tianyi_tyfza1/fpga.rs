@@ -137,6 +137,14 @@ pub const REG_XGMAC_CTRL: u32 = 0x0001_0001;
 
 pub const LED_IDLE: u32 = 0x0024_9249;
 pub const LED_ONLINE_O5: u32 = 0x0020_9249;
+// Gen1 Pango P2GL (`0x23xxxxxx`) `REG_LED_CTRL` (`0x80`) is a 9-bit active-high
+// register with three 3-bit slots: WAG [2:0], LOS [5:3], PON [8:6]
+// (`0=off, 1=on, 2=250ms, 3=500ms, 4=1s`). Stock `libponrelay.so`
+// `drv_gpon_led_set(2, state)` mirrors the FTTR downlink PON state onto both
+// `[8:6]` and `[5:3]`, writing `1` when any sub-ONU is registered and `0` when
+// idle or suppressed by LED stealth mode.
+pub const PANGO_LED_OFF: u32 = 0x0000_0000;
+pub const PANGO_LED_ONLINE_O5: u32 = (1 << 6) | (1 << 3);
 
 // OMCI Ethernet framer registers (Mode 0x13 = 64-byte EtherType 0x8888 frames).
 pub const REG_OMCI_OLT_MAC_LO: u32 = 0x0003_0000;
@@ -767,8 +775,18 @@ impl<B: CaneBus> CaneOlt<B> {
     }
 
     pub fn set_led_online(&mut self, any_o5: bool) -> io::Result<()> {
-        self.bus
-            .write_reg(REG_LED_CTRL, if any_o5 { LED_ONLINE_O5 } else { LED_IDLE })
+        let value = if self.is_pango_gen1()? {
+            if any_o5 {
+                PANGO_LED_ONLINE_O5
+            } else {
+                PANGO_LED_OFF
+            }
+        } else if any_o5 {
+            LED_ONLINE_O5
+        } else {
+            LED_IDLE
+        };
+        self.bus.write_reg(REG_LED_CTRL, value)
     }
 
     /// FPGA authentication, pre-reset, and core mode setup using the default key.
@@ -1579,5 +1597,22 @@ pub(crate) mod tests {
         assert_eq!(olt.read_reg(REG_PLOAM_TX_W0).unwrap(), 0x020a_1090);
         assert_eq!(olt.read_reg(REG_PLOAM_TX_W1).unwrap(), 0x0100_0000);
         assert_eq!(olt.read_reg(REG_PLOAM_TX_W2).unwrap(), 0x0000_0000);
+    }
+
+    #[test]
+    fn set_led_online_uses_generation_specific_register_encoding() {
+        let mut cane = CaneOlt::new(MockCaneBus::new_ready());
+        cane.set_led_online(false).unwrap();
+        assert_eq!(cane.read_reg(REG_LED_CTRL).unwrap(), LED_IDLE);
+        cane.set_led_online(true).unwrap();
+        assert_eq!(cane.read_reg(REG_LED_CTRL).unwrap(), LED_ONLINE_O5);
+
+        let mut pango_bus = MockCaneBus::default();
+        pango_bus.regs.insert(REG_VERSION, 0x2309_1441);
+        let mut pango = CaneOlt::new(pango_bus);
+        pango.set_led_online(false).unwrap();
+        assert_eq!(pango.read_reg(REG_LED_CTRL).unwrap(), PANGO_LED_OFF);
+        pango.set_led_online(true).unwrap();
+        assert_eq!(pango.read_reg(REG_LED_CTRL).unwrap(), PANGO_LED_ONLINE_O5);
     }
 }
