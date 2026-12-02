@@ -5,6 +5,60 @@ STOP=20
 USE_PROCD=1
 PROG=/usr/sbin/fttrd
 
+wait_fttrd_exit() {
+	local i=0
+	while [ "$i" -lt 10 ]; do
+		pgrep -x fttrd >/dev/null 2>&1 || return 0
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
+cleanup_fttr_interfaces() {
+	local dev path alias
+
+	# Detach every fttr0..fttrN / fttr0.* interface from any bridge (e.g. br-lan)
+	# and bring them administratively down.
+	for path in /sys/class/net/fttr[0-9]*; do
+		[ -e "$path" ] || continue
+		dev="${path##*/}"
+		[ -L "$path/master" ] && ip link set dev "$dev" nomaster 2>/dev/null || true
+		ip link set dev "$dev" down 2>/dev/null || true
+	done
+
+	# Delete dynamically created fttr1..fttrN VLAN VPORTs before outer fttr0.* VLANs.
+	for path in /sys/class/net/fttr[1-9]*; do
+		[ -e "$path" ] || continue
+		dev="${path##*/}"
+		alias="$(cat "$path/ifalias" 2>/dev/null || true)"
+		if [ "$alias" = "fttrd:tyfza1-vport" ] || [ -f "/proc/net/vlan/$dev" ]; then
+			ip link del dev "$dev" 2>/dev/null || true
+		fi
+	done
+
+	for path in /sys/class/net/fttr0.*; do
+		[ -e "$path" ] || continue
+		dev="${path##*/}"
+		ip link del dev "$dev" 2>/dev/null || true
+	done
+
+	# Remove runtime downstream bridge membership receipts.
+	rm -f /var/run/fttr-downstream/fttr* 2>/dev/null || true
+	rmdir /var/run/fttr-downstream 2>/dev/null || true
+
+	# Bring down the isolated TR-069 management interface while FTTR is stopped.
+	if uci -q get network.fttr_tr069 >/dev/null 2>&1; then
+		ifdown fttr_tr069 2>/dev/null || true
+	fi
+
+	# Evict fttr0 from fw4 flowtable when present.
+	if command -v nft >/dev/null 2>&1 && command -v fw4 >/dev/null 2>&1; then
+		if nft list flowtable inet fw4 ft 2>/dev/null | grep -q 'fttr0'; then
+			fw4 -q reload 2>/dev/null || true
+		fi
+	fi
+}
+
 start_service() {
 	# Let fttrd's exact platform registry fail closed before touching hardware.
 	if ! "$PROG" --platform-check >/dev/null 2>&1; then
@@ -12,6 +66,13 @@ start_service() {
 	fi
 
 	echo "[*] Initializing FTTR Micro-OLT Subsystem..."
+
+	# Restore isolated TR-069 management interface if enabled in UCI and currently down.
+	if [ "$(uci -q get network.fttr_tr069.auto 2>/dev/null)" = "1" ]; then
+		if ! ubus call network.interface.fttr_tr069 status 2>/dev/null | grep -Eq '"up":[[:space:]]*true'; then
+			ifup fttr_tr069 >/dev/null 2>&1 || true
+		fi
+	fi
 
 	# Start the controller daemon.
 	procd_open_instance
@@ -50,6 +111,8 @@ service_stopped() {
 	if "$PROG" --platform-check >/dev/null 2>&1; then
 		/usr/sbin/fttrctl optical shutdown-offline --json || logger -t fttr "Optical reset not confirmed after stop"
 	fi
+	wait_fttrd_exit
+	cleanup_fttr_interfaces
 }
 
 service_triggers() {
@@ -59,6 +122,7 @@ service_triggers() {
 }
 
 reload_service() {
+	pgrep -x fttrd >/dev/null 2>&1 || return 0
 	/usr/sbin/fttrctl optical reload --json || return $?
 	/usr/sbin/fttrctl config reload
 }
