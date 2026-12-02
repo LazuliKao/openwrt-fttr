@@ -4,10 +4,10 @@
 //! `tyfza1-cane-fpga` kernel module (no `/dev/mem`, no sysfs GPIO).
 use crate::pon_engine::ploam::PloamFrame;
 use std::{
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::io::AsRawFd,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU8, Ordering},
     thread,
     time::{Duration, Instant},
@@ -411,6 +411,107 @@ const CIPHERTEXT_FILE_CANDIDATES: &[&str] = &[
     "/etc/fttr/hw_oltfpga_ciphertext",
 ];
 
+/// Fixed `rtl9617c-factory` layout slot for `FPGA_CIPHERTEXT` (`HW_OLTFPGA_CIPHERTEXT`).
+pub const FACTORY_FPGA_CIPHERTEXT_OFFSET: u64 = 0x4c00;
+pub const FACTORY_FPGA_CIPHERTEXT_CAPACITY: usize = 0x80;
+
+/// Parses a NUL/`0xFF`-padded `FPGA_CIPHERTEXT` byte buffer from the factory
+/// partition or NVMEM cell. Returns `None` when the slot is unprogrammed
+/// (all `0xFF` / `0x00`).
+pub fn parse_fpga_ciphertext_factory_bytes(raw: &[u8]) -> Option<io::Result<[u32; 8]>> {
+    if raw.is_empty() || raw.iter().all(|&b| b == 0xff || b == 0x00) {
+        return None;
+    }
+    let end = raw
+        .iter()
+        .position(|&b| b == 0x00 || b == 0xff)
+        .unwrap_or(raw.len());
+    let slice = &raw[..end];
+    if slice.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    match std::str::from_utf8(slice) {
+        Ok(text) => Some(parse_fpga_ciphertext(text)),
+        Err(err) => Some(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("non-UTF-8 FPGA ciphertext in factory: {err}"),
+        ))),
+    }
+}
+
+fn load_fpga_ciphertext_from_nvmem() -> Option<([u32; 8], String)> {
+    let devices = fs::read_dir("/sys/bus/nvmem/devices").ok()?;
+    for dev in devices.flatten() {
+        let cells_dir = dev.path().join("cells");
+        let Ok(cells) = fs::read_dir(&cells_dir) else {
+            continue;
+        };
+        for cell in cells.flatten() {
+            let name = cell.file_name();
+            if !name.to_string_lossy().starts_with("fpga-ciphertext@") {
+                continue;
+            }
+            let path = cell.path();
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            if let Some(res) = parse_fpga_ciphertext_factory_bytes(&raw) {
+                match res {
+                    Ok(words) => return Some((words, format!("nvmem:{}", path.display()))),
+                    Err(err) => {
+                        eprintln!(
+                            "[-] Ignoring invalid factory nvmem FPGA ciphertext {}: {err}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_factory_ubi_device() -> Option<PathBuf> {
+    let entries = fs::read_dir("/sys/class/ubi").ok()?;
+    for entry in entries.flatten() {
+        let name_path = entry.path().join("name");
+        if fs::read_to_string(&name_path).is_ok_and(|value| value.trim() == "factory") {
+            let dev_path = Path::new("/dev").join(entry.file_name());
+            if dev_path.exists() {
+                return Some(dev_path);
+            }
+        }
+    }
+    None
+}
+
+fn load_fpga_ciphertext_from_factory_ubi() -> Option<([u32; 8], String)> {
+    let dev_path = find_factory_ubi_device()?;
+    let mut file = File::open(&dev_path).ok()?;
+    file.seek(SeekFrom::Start(FACTORY_FPGA_CIPHERTEXT_OFFSET))
+        .ok()?;
+    let mut buf = [0xffu8; FACTORY_FPGA_CIPHERTEXT_CAPACITY];
+    file.read_exact(&mut buf).ok()?;
+    match parse_fpga_ciphertext_factory_bytes(&buf)? {
+        Ok(words) => Some((
+            words,
+            format!(
+                "factory:{}@0x{:x}",
+                dev_path.display(),
+                FACTORY_FPGA_CIPHERTEXT_OFFSET
+            ),
+        )),
+        Err(err) => {
+            eprintln!(
+                "[-] Ignoring invalid factory UBI FPGA ciphertext {}@0x{:x}: {err}",
+                dev_path.display(),
+                FACTORY_FPGA_CIPHERTEXT_OFFSET
+            );
+            None
+        }
+    }
+}
+
 /// Parses a 256-bit `HW_OLTFPGA_CIPHERTEXT` string into 8 big-word-order 32-bit
 /// values written to FPGA registers `0x57` down to `0x50`.
 ///
@@ -481,7 +582,9 @@ pub fn parse_fpga_ciphertext(raw: &str) -> io::Result<[u32; 8]> {
     ))
 }
 
-/// Loads a per-device 256-bit `HW_OLTFPGA_CIPHERTEXT` from UCI or `/etc/fttr/`.
+/// Loads a per-device 256-bit `HW_OLTFPGA_CIPHERTEXT` from UCI, `/etc/fttr/`,
+/// the `factory` NVMEM cell (`fpga-ciphertext@4c00`), or the `factory` UBI
+/// volume at `0x4c00`.
 pub fn load_fpga_ciphertext() -> Option<([u32; 8], String)> {
     if let Ok(mut uci) = openwrt_uci::Uci::new() {
         for (section, option) in [
@@ -513,7 +616,11 @@ pub fn load_fpga_ciphertext() -> Option<([u32; 8], String)> {
         }
     }
 
-    None
+    if let Some(found) = load_fpga_ciphertext_from_nvmem() {
+        return Some(found);
+    }
+
+    load_fpga_ciphertext_from_factory_ubi()
 }
 
 // WTG backplane 2.5G HSGMII SerDes indirect configuration words.
@@ -1414,6 +1521,28 @@ pub(crate) mod tests {
         assert_eq!(parse_fpga_ciphertext(compact).unwrap(), words);
 
         assert!(parse_fpga_ciphertext("deadbeef").is_err());
+    }
+
+    #[test]
+    fn parse_fpga_ciphertext_factory_bytes_handles_erased_and_nul_padded() {
+        let erased = [0xffu8; FACTORY_FPGA_CIPHERTEXT_CAPACITY];
+        assert!(parse_fpga_ciphertext_factory_bytes(&erased).is_none());
+
+        let zeroed = [0x00u8; FACTORY_FPGA_CIPHERTEXT_CAPACITY];
+        assert!(parse_fpga_ciphertext_factory_bytes(&zeroed).is_none());
+
+        let key = "01020304,05060708,090a0b0c,0d0e0f10,11121314,15161718,191a1b1c,1d1e1f20";
+        let mut slot = [0xffu8; FACTORY_FPGA_CIPHERTEXT_CAPACITY];
+        slot[..key.len()].copy_from_slice(key.as_bytes());
+        slot[key.len()] = 0x00;
+        let words = parse_fpga_ciphertext_factory_bytes(&slot).unwrap().unwrap();
+        assert_eq!(words[0], 0x0102_0304);
+        assert_eq!(words[7], 0x1d1e_1f20);
+
+        let mut invalid = [0xffu8; FACTORY_FPGA_CIPHERTEXT_CAPACITY];
+        invalid[..8].copy_from_slice(b"deadbeef");
+        invalid[8] = 0x00;
+        assert!(parse_fpga_ciphertext_factory_bytes(&invalid).unwrap().is_err());
     }
 
     #[test]

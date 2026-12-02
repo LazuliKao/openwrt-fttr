@@ -522,7 +522,7 @@ fn initialize_hardware(
     );
     if (auth.status & 1) != 0 {
         eprintln!(
-            "[!] FPGA auth_alarm=1 (CipherAuth:FAIL) on 0x{:08x}; this board requires its per-device HW_OLTFPGA_CIPHERTEXT (from stock ubi_Config/config_hs.xml) in /etc/fttr/fpga_ciphertext or UCI fttr.optical.fpga_ciphertext.",
+            "[!] FPGA auth_alarm=1 (CipherAuth:FAIL) on 0x{:08x}; this board requires its per-device HW_OLTFPGA_CIPHERTEXT (from stock ubi_Config/config_hs.xml) in factory@0x4c00, /etc/fttr/fpga_ciphertext, or UCI fttr.optical.fpga_ciphertext.",
             auth.version
         );
     }
@@ -551,6 +551,7 @@ fn initialize_hardware(
     }
 
     vport::bring_nni_up(stopping)?;
+    vport::ensure_nni_flowtable_offload();
     olt.init_gpon_mac_and_omci(false)?;
 
     let cal_deadline = Instant::now() + Duration::from_secs(60);
@@ -1583,6 +1584,7 @@ async fn run_async(platform: PlatformContext) {
 
                 if Instant::now() >= next_ddm_sample {
                     let _ = with_olt(|olt| optical::read_raw_ddm(olt).map(|_| ()));
+                    vport::reconcile_nni_flowtable_offload();
                     let _ = crate::capabilities::set_runtime_menu_page(
                         "hl202",
                         hl202_page_needed(&pon_engine_loop),
