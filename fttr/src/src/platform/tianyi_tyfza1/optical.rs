@@ -30,7 +30,10 @@ pub const CHIP_TYPE_UX3326: u8 = 0x01;
 pub const CHIP_TYPE_GN25L99: u8 = 0x0a;
 pub const CHIP_TYPE_TSO40201: u8 = 0x14;
 
-pub const CAL_MIN_BLOB_BYTES: usize = 0x295;
+pub const CAL_UX3326_BLOB_BYTES: usize = 0x24c;
+pub const CAL_TSO40201_BLOB_BYTES: usize = 0x274;
+pub const CAL_GN25L99_BLOB_BYTES: usize = 0x295;
+pub const CAL_MIN_BLOB_BYTES: usize = CAL_UX3326_BLOB_BYTES;
 pub const CAL_REG_OFFSET: usize = 0x1c;
 pub const CAL_REG_COUNT: usize = 56;
 pub const GN25L99_REG_COUNT: usize = 128;
@@ -224,12 +227,16 @@ fn reg_count_for_chip_type(chip_type: u8) -> usize {
     }
 }
 
-/// Validates a `rtkoltbosa_k.bin` / `bosa_olt_calibration` blob and returns
-/// `(chip_type, i2c_write_addr, register_slice)` matching stock `rtkoltbosa`:
-/// - `0x0a` (`GN25L99`): 128 registers (`0x00..=0x7f`)
-/// - `0x14` (`TSO40201`): 96 registers (`0x00..=0x5f`)
-/// - `0x01` (`UX3326`/`UX3326S`, default): 56 registers (`0x00..=0x37`)
-pub fn validate_calibration_blob_full(raw: &[u8]) -> io::Result<(u8, u8, Vec<u8>)> {
+pub const fn blob_len_for_chip_type(chip_type: u8) -> usize {
+    match chip_type {
+        CHIP_TYPE_UX3326 => CAL_UX3326_BLOB_BYTES,
+        CHIP_TYPE_TSO40201 => CAL_TSO40201_BLOB_BYTES,
+        CHIP_TYPE_GN25L99 => CAL_GN25L99_BLOB_BYTES,
+        _ => CAL_GN25L99_BLOB_BYTES,
+    }
+}
+
+fn resolve_blob_len(raw: &[u8]) -> io::Result<usize> {
     if raw.len() < CAL_MIN_BLOB_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -240,8 +247,45 @@ pub fn validate_calibration_blob_full(raw: &[u8]) -> io::Result<(u8, u8, Vec<u8>
             ),
         ));
     }
+    let chip_type = raw[CAL_CHIP_TYPE_INDEX];
+    let header_len = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+    let blob_len = if header_len == 0 {
+        if raw.iter().all(|&b| b == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "OLT BOSA calibration blob is all zeros",
+            ));
+        }
+        blob_len_for_chip_type(chip_type)
+    } else {
+        header_len
+    };
+    let min_len = CAL_MIN_BLOB_BYTES.max(CAL_REG_OFFSET + reg_count_for_chip_type(chip_type));
+    if blob_len < min_len || blob_len > raw.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "OLT BOSA calibration blob length invalid (header={blob_len}, available={}, min={min_len})",
+                raw.len()
+            ),
+        ));
+    }
+    Ok(blob_len)
+}
+
+/// Validates a `rtkoltbosa_k.bin` / `bosa_olt_calibration` blob and returns
+/// `(chip_type, i2c_write_addr, register_slice)` matching stock `rtkoltbosa`:
+/// - `0x01` (`UX3326`/`UX3326S`, default): 588 B (`0x024c`), 56 registers (`0x00..=0x37`)
+/// - `0x14` (`TSO40201`): 628 B (`0x0274`), 96 registers (`0x00..=0x5f`)
+/// - `0x0a` (`GN25L99`): 661 B (`0x0295`), 128 registers (`0x00..=0x7f`)
+///
+/// The checksum is the pure XOR of `raw[..blob_len]` excluding byte 2, matching
+/// stock `rtkoltbosa` (`blob_len` from big-endian `raw[0..2]`). Trailing `0xff`
+/// flash padding in 1024-byte `factory@0x4800` nvmem cells is ignored.
+pub fn validate_calibration_blob_full(raw: &[u8]) -> io::Result<(u8, u8, Vec<u8>)> {
+    let blob_len = resolve_blob_len(raw)?;
     let mut xor_sum = 0u8;
-    for (idx, &byte) in raw[..CAL_MIN_BLOB_BYTES].iter().enumerate() {
+    for (idx, &byte) in raw[..blob_len].iter().enumerate() {
         if idx != CAL_CHECKSUM_INDEX {
             xor_sum ^= byte;
         }
@@ -250,7 +294,7 @@ pub fn validate_calibration_blob_full(raw: &[u8]) -> io::Result<(u8, u8, Vec<u8>
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "OLT BOSA calibration XOR checksum mismatch (got 0x{xor_sum:02x}, expected 0x{:02x})",
+                "OLT BOSA calibration XOR checksum mismatch over {blob_len} bytes (got 0x{xor_sum:02x}, expected 0x{:02x})",
                 raw[CAL_CHECKSUM_INDEX]
             ),
         ));
@@ -788,8 +832,9 @@ mod tests {
     }
 
     fn make_signed_blob(chip_type: u8, i2c_addr: u8, ddm_cal: DdmCalibration) -> Vec<u8> {
-        let mut raw = vec![0u8; CAL_MIN_BLOB_BYTES];
-        raw[0..2].copy_from_slice(&(CAL_MIN_BLOB_BYTES as u16).to_be_bytes());
+        let len = blob_len_for_chip_type(chip_type);
+        let mut raw = vec![0u8; len];
+        raw[0..2].copy_from_slice(&(len as u16).to_be_bytes());
         raw[CAL_CHIP_TYPE_INDEX] = chip_type;
         raw[CAL_I2C_ADDR_INDEX] = i2c_addr;
         raw[0x08..0x0a].copy_from_slice(&ddm_cal.tx_slope.to_be_bytes());
@@ -806,8 +851,14 @@ mod tests {
     }
 
     fn sign_blob(raw: &mut [u8]) {
+        let header_len = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+        let len = if header_len != 0 {
+            header_len
+        } else {
+            raw.len()
+        };
         let mut xor_sum = 0u8;
-        for (i, &b) in raw[..CAL_MIN_BLOB_BYTES].iter().enumerate() {
+        for (i, &b) in raw[..len].iter().enumerate() {
             if i != CAL_CHECKSUM_INDEX {
                 xor_sum ^= b;
             }
@@ -817,6 +868,7 @@ mod tests {
 
     struct I2cMock {
         inner: MockCaneBus,
+        expected_addr: u32,
         i2c_regs: [u8; 256],
         writes: Vec<(u8, u8)>,
         reads: Vec<u8>,
@@ -824,8 +876,13 @@ mod tests {
 
     impl I2cMock {
         fn new() -> Self {
+            Self::with_addr(UX3326S_ADDR_WRITE)
+        }
+
+        fn with_addr(expected_addr: u32) -> Self {
             Self {
                 inner: MockCaneBus::new_ready(),
+                expected_addr,
                 i2c_regs: [0; 256],
                 writes: Vec::new(),
                 reads: Vec::new(),
@@ -849,7 +906,7 @@ mod tests {
             self.inner.write_reg(addr, val)?;
             if addr == REG_I2C_CMD
                 && val == 1
-                && self.inner.read_reg(REG_I2C_DEV)? == UX3326S_ADDR_WRITE
+                && self.inner.read_reg(REG_I2C_DEV)? == self.expected_addr
             {
                 let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as u8;
                 let data = (self.inner.read_reg(REG_I2C_TX)? & 0xff) as u8;
@@ -866,7 +923,7 @@ mod tests {
 
     #[test]
     fn calibration_blob_xor_checksum_validates_and_rejects_corruption() {
-        let mut blob = vec![0u8; CAL_MIN_BLOB_BYTES];
+        let mut blob = vec![0u8; CAL_GN25L99_BLOB_BYTES];
         blob[CAL_REG_OFFSET..CAL_REG_OFFSET + CAL_REG_COUNT].copy_from_slice(&UX3326S_DEFAULT_CAL);
         sign_blob(&mut blob);
 
@@ -876,6 +933,102 @@ mod tests {
         blob[CAL_REG_OFFSET + 5] ^= 0x01;
         assert!(validate_calibration_blob(&blob).is_err());
         assert!(validate_calibration_blob(&blob[..100]).is_err());
+        assert!(validate_calibration_blob(&vec![0xffu8; 1024]).is_err());
+        assert!(validate_calibration_blob(&vec![0x00u8; 1024]).is_err());
+    }
+
+    #[test]
+    fn ux3326_588_byte_and_factory_ff_padded_blobs_validate_and_program_at_0xc6() {
+        let _guard = lock_global_bosa_test();
+        let cal = DdmCalibration {
+            tx_slope: 0x0152,
+            tx_offset: 0,
+            rx_slope: 0x0100,
+            rx_offset: 0,
+            temp_slope: 0x01ec,
+            temp_offset: -29506,
+            bias_slope: 0x014a,
+            bias_offset: 0,
+            vcc_slope: 0x00ed,
+            vcc_offset: 0,
+        };
+        let mut raw = make_signed_blob(CHIP_TYPE_UX3326, 0xc6, cal);
+        assert_eq!(raw.len(), 588);
+        assert_eq!(&raw[0..2], &[0x02, 0x4c]);
+        raw[CAL_REG_OFFSET..CAL_REG_OFFSET + CAL_REG_COUNT].copy_from_slice(&UX3326S_DEFAULT_CAL);
+        sign_blob(&mut raw);
+
+        // Standalone 588-byte /var/config/rtkoltbosa_k.bin validates cleanly.
+        let (chip_type, i2c_addr, regs) = validate_calibration_blob_full(&raw).unwrap();
+        assert_eq!(chip_type, CHIP_TYPE_UX3326);
+        assert_eq!(i2c_addr, 0xc6);
+        assert_eq!(regs, UX3326S_DEFAULT_CAL);
+
+        // 1024-byte factory@0x4800 cell with 436 trailing 0xff padding bytes also validates
+        // (regression check: fixed 661-byte XOR previously included 73 odd 0xff bytes).
+        let mut factory_cell = raw.clone();
+        factory_cell.resize(1024, 0xff);
+        let (padded_chip, padded_addr, padded_regs) =
+            validate_calibration_blob_full(&factory_cell).unwrap();
+        assert_eq!(padded_chip, CHIP_TYPE_UX3326);
+        assert_eq!(padded_addr, 0xc6);
+        assert_eq!(padded_regs, UX3326S_DEFAULT_CAL);
+
+        // Truncated 587-byte file must be rejected.
+        assert!(validate_calibration_blob_full(&raw[..587]).is_err());
+
+        // Programming UX3326 with i2c_addr=0xc6 writes unlock + 56 regs to 0xc6.
+        let mut olt = CaneOlt::new(I2cMock::with_addr(0xc6));
+        let blob = CalibrationBlob {
+            source: "nvmem:bosa_olt_calibration".into(),
+            raw: factory_cell,
+            chip_type: padded_chip,
+            i2c_addr: padded_addr,
+            registers: padded_regs,
+            ddm_cal: Some(cal),
+            is_fallback: false,
+        };
+        let receipt = program_calibration(&mut olt, &blob, || Ok(())).unwrap();
+        assert_eq!(receipt.register_writes, 56);
+        assert_eq!(olt.bus().i2c_regs[0x7b], 0x66);
+        assert_eq!(olt.bus().i2c_regs[0x00], UX3326S_DEFAULT_CAL[0]);
+        assert_eq!(olt.bus().i2c_regs[0x37], UX3326S_DEFAULT_CAL[55]);
+    }
+
+    #[test]
+    fn tso40201_628_byte_and_gn25l99_661_byte_factory_ff_padded_blobs_validate() {
+        let cal = DdmCalibration::default();
+
+        // TSO40201: 628 B (0x0274), 96 registers, both raw and 1024 B 0xff-padded.
+        let mut tso = make_signed_blob(CHIP_TYPE_TSO40201, 0xd0, cal);
+        assert_eq!(tso.len(), 628);
+        assert_eq!(&tso[0..2], &[0x02, 0x74]);
+        tso[CAL_REG_OFFSET + 95] = 0x5a;
+        sign_blob(&mut tso);
+        let mut tso_padded = tso.clone();
+        tso_padded.resize(1024, 0xff);
+        let (ct, addr, regs) = validate_calibration_blob_full(&tso_padded).unwrap();
+        assert_eq!(ct, CHIP_TYPE_TSO40201);
+        assert_eq!(addr, 0xd0);
+        assert_eq!(regs.len(), TSO40201_REG_COUNT);
+        assert_eq!(regs[95], 0x5a);
+        assert!(validate_calibration_blob_full(&tso[..627]).is_err());
+
+        // GN25L99: 661 B (0x0295), 128 registers, padded to 1024 B with 363 odd 0xff bytes.
+        let mut gn = make_signed_blob(CHIP_TYPE_GN25L99, 0xd0, cal);
+        assert_eq!(gn.len(), 661);
+        assert_eq!(&gn[0..2], &[0x02, 0x95]);
+        gn[CAL_REG_OFFSET + 127] = 0xa5;
+        sign_blob(&mut gn);
+        let mut gn_padded = gn.clone();
+        gn_padded.resize(1024, 0xff);
+        let (ct, addr, regs) = validate_calibration_blob_full(&gn_padded).unwrap();
+        assert_eq!(ct, CHIP_TYPE_GN25L99);
+        assert_eq!(addr, 0xd0);
+        assert_eq!(regs.len(), GN25L99_REG_COUNT);
+        assert_eq!(regs[127], 0xa5);
+        // Truncated GN25L99 blob (600 < 661 declared in header) must be rejected.
+        assert!(validate_calibration_blob_full(&gn[..600]).is_err());
     }
 
     #[test]
