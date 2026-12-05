@@ -49,9 +49,16 @@ const BITSTREAM_FILE_CANDIDATES: &[&str] = &[
 ];
 const FACTORY_FPGA_OFFSET: u64 = 0x10000;
 const FACTORY_FPGA_MAX_BYTES: u64 = 0x7e0000;
-const STATUS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const STATUS_MAX_AGE: Duration = Duration::from_secs(4);
-const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const STATUS_SAMPLE_ACTIVE_INTERVAL: Duration = Duration::from_secs(2);
+const STATUS_SAMPLE_IDLE_INTERVAL: Duration = Duration::from_secs(5);
+const STATUS_MAX_AGE: Duration = Duration::from_secs(12);
+const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const DDM_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+const FLOWTABLE_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+const OFFLOAD_CACHE_TTL: Duration = Duration::from_secs(3);
+const LOOP_MAX_WAIT: Duration = Duration::from_millis(500);
+const FULL_IDENTITY_POLL_STRIDE: u32 = 10;
+const STALE_HOLD_POLL_STRIDE: u32 = 20;
 const PANEL_LEDS_OFF_FLAG: &str = "/var/run/rtl9617c_leds_off";
 
 const LED_STATE_UNKNOWN: u8 = 0;
@@ -68,6 +75,7 @@ struct LiveSlot {
     vendor: [u8; 4],
     serial: [u8; 4],
     eqd: u32,
+    raw_status: u32,
 }
 
 impl LiveSlot {
@@ -96,7 +104,6 @@ struct PortCounters {
 struct StatusSample {
     at: Option<Instant>,
     tx_enabled: Option<bool>,
-    offload: DataPathOffloadStatus,
     ports: BTreeMap<u8, PortCounters>,
 }
 
@@ -104,6 +111,12 @@ impl StatusSample {
     fn fresh(&self) -> bool {
         self.at.is_some_and(|at| at.elapsed() < STATUS_MAX_AGE)
     }
+}
+
+#[derive(Clone)]
+struct OffloadCache {
+    at: Instant,
+    status: DataPathOffloadStatus,
 }
 
 struct RuntimeState {
@@ -115,6 +128,7 @@ struct RuntimeState {
     cleanup_pending: AtomicBool,
     last_led_state: AtomicU8,
     status: Mutex<Arc<StatusSample>>,
+    offload_cache: Mutex<Option<OffloadCache>>,
 }
 
 static STATE: OnceLock<RuntimeState> = OnceLock::new();
@@ -129,6 +143,7 @@ fn runtime_state() -> &'static RuntimeState {
         cleanup_pending: AtomicBool::new(false),
         last_led_state: AtomicU8::new(LED_STATE_UNKNOWN),
         status: Mutex::new(Arc::default()),
+        offload_cache: Mutex::new(None),
     })
 }
 
@@ -800,28 +815,40 @@ impl OpticalBackend for RuntimeOptics<'_> {
 fn poll_slots_once(
     pon_engine: &Mutex<PonEngine>,
     services: &mut service::Services,
+    full_identity_refresh: bool,
+    stale_hold_mask: &mut u16,
 ) -> io::Result<()> {
+    let prev_slots: BTreeMap<u8, LiveSlot> = runtime_state()
+        .live_slots
+        .lock()
+        .map(|map| map.clone())
+        .unwrap_or_default();
+
     let mut observations = Vec::with_capacity(usize::from(MAX_SLOTS));
     with_olt(|olt| {
         for slot in 0..MAX_SLOTS {
-            observations.push(olt.poll_slot(slot)?);
+            let cached = if full_identity_refresh {
+                None
+            } else {
+                prev_slots
+                    .get(&slot)
+                    .map(|live| (live.raw_status, live.vendor, live.serial, live.eqd))
+            };
+            let check_hold = (*stale_hold_mask & (1u16 << slot)) != 0;
+            observations.push(olt.poll_slot_with_cache(slot, cached, check_hold)?);
         }
         Ok(())
     })?;
+    *stale_hold_mask = 0;
 
     let mut any_o5 = false;
     for obs in observations {
         let slot = obs.slot;
-        let current = runtime_state()
-            .live_slots
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&slot).cloned());
+        let current = prev_slots.get(&slot);
 
         if obs.online_o5 && obs.has_serial() {
             any_o5 = true;
             let same_onu = current
-                .as_ref()
                 .is_some_and(|live| live.vendor == obs.vendor && live.serial == obs.serial);
             if !same_onu {
                 if current.is_some() {
@@ -829,6 +856,7 @@ fn poll_slots_once(
                 }
                 if let Err(error) = with_olt(|olt| olt.activate_slot_dba(slot)) {
                     eprintln!("[-] TYFZA1 slot {slot} DBA activation failed: {error}");
+                    *stale_hold_mask |= 1u16 << slot;
                     continue;
                 }
                 let epoch = runtime_state().next_epoch.fetch_add(1, Ordering::Relaxed);
@@ -837,6 +865,7 @@ fn poll_slots_once(
                     vendor: obs.vendor,
                     serial: obs.serial,
                     eqd: obs.eqd,
+                    raw_status: obs.raw_status,
                 };
                 let serial_str = live.serial_string();
                 let vendor_str = String::from_utf8_lossy(&obs.vendor).into_owned();
@@ -855,6 +884,7 @@ fn poll_slots_once(
                         for old in displaced {
                             if old != slot {
                                 retire_slot(old, pon_engine, services);
+                                *stale_hold_mask |= 1u16 << old;
                             }
                         }
                     }
@@ -865,10 +895,18 @@ fn poll_slots_once(
                 );
                 let _ = serial_str;
                 services.start(slot, vendor_str);
+            } else if current.is_some_and(|live| live.raw_status != obs.raw_status || live.eqd != obs.eqd) {
+                if let Ok(mut map) = runtime_state().live_slots.lock() {
+                    if let Some(live) = map.get_mut(&slot) {
+                        live.raw_status = obs.raw_status;
+                        live.eqd = obs.eqd;
+                    }
+                }
             }
         } else if current.is_some() {
             println!("[*] TYFZA1 ONU slot {slot} left O5 (status=0x{:08x}).", obs.raw_status);
             retire_slot(slot, pon_engine, services);
+            *stale_hold_mask |= 1u16 << slot;
         }
     }
 
@@ -967,13 +1005,42 @@ fn read_rtl9617c_offload_status() -> DataPathOffloadStatus {
     let Ok(state_text) = state_text else {
         return DataPathOffloadStatus::default();
     };
-    let flows_text = fs::read_to_string("/sys/kernel/debug/4f4300000.ethernet/flows").ok();
     let l2fe_bridge = fs::read_to_string("/sys/module/rtl9617c_ni/parameters/l2fe_bridge").ok();
+    // Avoid acquiring fe->lock to format the entire flows debugfs table when
+    // state already reports zero active flows or offload disabled.
+    let flows_nonzero = state_text.split_whitespace().any(|tok| {
+        tok.strip_prefix("flows=")
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+    });
+    let flows_text = if flows_nonzero {
+        fs::read_to_string("/sys/kernel/debug/4f4300000.ethernet/flows").ok()
+    } else {
+        Some(String::new())
+    };
     parse_rtl9617c_fe_state(
         &state_text,
         flows_text.as_deref(),
         l2fe_bridge.as_deref(),
     )
+}
+
+fn cached_rtl9617c_offload_status() -> DataPathOffloadStatus {
+    if let Ok(guard) = runtime_state().offload_cache.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.at.elapsed() < OFFLOAD_CACHE_TTL {
+                return entry.status.clone();
+            }
+        }
+    }
+    let status = read_rtl9617c_offload_status();
+    if let Ok(mut guard) = runtime_state().offload_cache.lock() {
+        *guard = Some(OffloadCache {
+            at: Instant::now(),
+            status: status.clone(),
+        });
+    }
+    status
 }
 
 fn hl202_page_needed(pon_engine: &Mutex<PonEngine>) -> bool {
@@ -1006,14 +1073,14 @@ fn hl202_page_needed(pon_engine: &Mutex<PonEngine>) -> bool {
         })
 }
 
-fn refresh_status_sample() {
+fn refresh_status_sample() -> bool {
     let tx_enabled = with_olt(|olt| olt.is_tx_enabled()).ok();
-    let offload = read_rtl9617c_offload_status();
     let live: Vec<(u8, LiveSlot)> = runtime_state()
         .live_slots
         .lock()
         .map(|map| map.iter().map(|(&id, s)| (id, s.clone())).collect())
         .unwrap_or_default();
+    let has_live = !live.is_empty();
     let previous = runtime_state()
         .status
         .lock()
@@ -1069,10 +1136,10 @@ fn refresh_status_sample() {
         *guard = Arc::new(StatusSample {
             at: Some(now),
             tx_enabled,
-            offload,
             ports,
         });
     }
+    has_live
 }
 
 fn data_path(
@@ -1080,6 +1147,7 @@ fn data_path(
     serial: &str,
     inventory: Option<fttr_api::OnuOmciInventory>,
     sample: Option<&StatusSample>,
+    offload: &DataPathOffloadStatus,
 ) -> DataPathStatus {
     let resources = super::active_resources();
     let iface = resources.interface(id).unwrap_or("unmapped").to_string();
@@ -1114,7 +1182,6 @@ fn data_path(
         })
         .filter(|ports| !ports.is_empty())
         .or_else(|| res.map(|r| vec![r.gem_id]));
-    let offload = sample.map(|s| s.offload.clone()).unwrap_or_default();
     DataPathStatus {
         interface: iface,
         gem_ports,
@@ -1126,7 +1193,7 @@ fn data_path(
         current_rx_kbps: port.and_then(|p| p.rx_kbps),
         olt_channel_gem: res.map(|r| r.gem_id),
         forwarding_verified: Some(port.is_some()),
-        offload,
+        offload: offload.clone(),
         measurements,
     }
 }
@@ -1194,6 +1261,11 @@ pub(crate) fn status_snapshot(
         .unwrap_or_default();
     let ready = optics.hardware_ready.load(Ordering::Acquire);
     let sample = (ready && status.fresh()).then_some(status.as_ref());
+    let offload = if ready && !engine.active_onus.is_empty() {
+        cached_rtl9617c_offload_status()
+    } else {
+        DataPathOffloadStatus::default()
+    };
 
     Ok(crate::platform::status::snapshot(
         &engine,
@@ -1212,7 +1284,7 @@ pub(crate) fn status_snapshot(
             },
             has_pon_mac_fec: false,
             onu_us_fec: BTreeMap::new(),
-            data_path: &|id, serial, inventory| data_path(id, serial, inventory, sample),
+            data_path: &|id, serial, inventory| data_path(id, serial, inventory, sample, &offload),
             fpga_status: if ready {
                 "ready".into()
             } else {
@@ -1590,8 +1662,11 @@ async fn run_async(platform: PlatformContext) {
             let mut optics = OpticalActor { state };
             let mut next_status_sample = Instant::now();
             let mut next_ddm_sample = Instant::now();
+            let mut next_flowtable_check = Instant::now();
             let mut next_slot_poll = Instant::now();
             let mut poll_failures = 0u8;
+            let mut poll_tick = 0u32;
+            let mut stale_hold_mask = u16::MAX;
 
             while ready_loop.load(Ordering::Acquire) && !stopping_loop.load(Ordering::Acquire) {
                 {
@@ -1612,23 +1687,43 @@ async fn run_async(platform: PlatformContext) {
 
                 services.refresh_auth();
 
-                if Instant::now() >= next_ddm_sample {
-                    let _ = with_olt(|olt| optical::read_raw_ddm(olt).map(|_| ()));
+                let now = Instant::now();
+                if now >= next_flowtable_check {
                     vport::reconcile_nni_flowtable_offload();
                     let _ = crate::capabilities::set_runtime_menu_page(
                         "hl202",
                         hl202_page_needed(&pon_engine_loop),
                     );
-                    next_ddm_sample = Instant::now() + Duration::from_secs(5);
+                    next_flowtable_check = Instant::now() + FLOWTABLE_RECONCILE_INTERVAL;
+                }
+
+                if Instant::now() >= next_ddm_sample {
+                    let _ = with_olt(|olt| optical::read_raw_ddm(olt).map(|_| ()));
+                    next_ddm_sample = Instant::now() + DDM_SAMPLE_INTERVAL;
                 }
 
                 if Instant::now() >= next_status_sample {
-                    refresh_status_sample();
-                    next_status_sample = Instant::now() + STATUS_SAMPLE_INTERVAL;
+                    let has_live = refresh_status_sample();
+                    let interval = if has_live {
+                        STATUS_SAMPLE_ACTIVE_INTERVAL
+                    } else {
+                        STATUS_SAMPLE_IDLE_INTERVAL
+                    };
+                    next_status_sample = Instant::now() + interval;
                 }
 
                 if optics.state == OpticalState::Enabled && Instant::now() >= next_slot_poll {
-                    match poll_slots_once(&pon_engine_loop, &mut services) {
+                    let full_identity_refresh = poll_tick % FULL_IDENTITY_POLL_STRIDE == 0;
+                    if poll_tick % STALE_HOLD_POLL_STRIDE == 0 {
+                        stale_hold_mask = u16::MAX;
+                    }
+                    poll_tick = poll_tick.wrapping_add(1);
+                    match poll_slots_once(
+                        &pon_engine_loop,
+                        &mut services,
+                        full_identity_refresh,
+                        &mut stale_hold_mask,
+                    ) {
                         Ok(()) => poll_failures = 0,
                         Err(error) => {
                             poll_failures += 1;
@@ -1646,7 +1741,28 @@ async fn run_async(platform: PlatformContext) {
                     next_slot_poll = Instant::now() + SLOT_POLL_INTERVAL;
                 }
 
-                thread::sleep(Duration::from_millis(50));
+                let now = Instant::now();
+                let mut next_deadline = next_status_sample
+                    .min(next_ddm_sample)
+                    .min(next_flowtable_check);
+                if optics.state == OpticalState::Enabled {
+                    next_deadline = next_deadline.min(next_slot_poll);
+                }
+                let wait = next_deadline
+                    .saturating_duration_since(now)
+                    .min(LOOP_MAX_WAIT);
+                if !wait.is_zero() {
+                    if let Ok(request) = optical_receiver.recv_timeout(wait) {
+                        let mut backend = RuntimeOptics {
+                            ready: ready_loop.load(Ordering::Acquire),
+                            services: &mut services,
+                            engine: &pon_engine_loop,
+                            stopping: &stopping_loop,
+                        };
+                        let response = optics.dispatch(&request, &mut backend, &stopping_loop);
+                        let _ = request.reply.send(response);
+                    }
+                }
             }
 
             // Drain any pending Shutdown request cleanly before exiting.

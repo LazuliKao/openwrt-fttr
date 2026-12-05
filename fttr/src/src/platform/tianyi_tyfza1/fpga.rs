@@ -1146,6 +1146,18 @@ impl<B: CaneBus> CaneOlt<B> {
     }
 
     pub fn poll_slot(&mut self, slot: u8) -> io::Result<SlotObservation> {
+        self.poll_slot_with_cache(slot, None, true)
+    }
+
+    /// Polls one ONU slot, optionally reusing cached `(raw_status, vendor, serial, eqd)`
+    /// for already-online slots whose status register is unchanged and skipping
+    /// `ONU_DBA_FixBW` reads on offline Pango Gen1 slots when `check_stale_hold` is false.
+    pub fn poll_slot_with_cache(
+        &mut self,
+        slot: u8,
+        cached: Option<(u32, [u8; 4], [u8; 4], u32)>,
+        check_stale_hold: bool,
+    ) -> io::Result<SlotObservation> {
         let generation = self.detect_generation()?;
         let pango_gen1 = generation == FpgaGeneration::PangoGen1;
         let hw_slot = self.hw_slot(slot)?;
@@ -1168,15 +1180,18 @@ impl<B: CaneBus> CaneOlt<B> {
                     eqd: 0,
                 });
             }
-            let fix_bw_reg = REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2 + 1;
-            let fix_bw = self.bus.read_reg(fix_bw_reg)?;
             // Stock `ONU_Status` (`0x40803 + 4*hw_slot`) + `ONU_DBA_FixBW`
             // (`0x40401 + 2*hw_slot`): bits[31:30] != 0 (active), bits[21:18] != 0 (O5),
             // and `PANGO_DBA_ACTIVE_BIT` (bit 18, `0x40000`) confirms OMCC is ready.
-            let ready = (raw_status >> 30) != 0
-                && (raw_status & 0x003c_0000) != 0
-                && (fix_bw & PANGO_DBA_ACTIVE_BIT) != 0;
-            (ready, fix_bw)
+            let status_o5 = (raw_status >> 30) != 0 && (raw_status & 0x003c_0000) != 0;
+            if !status_o5 && !check_stale_hold {
+                (false, 0)
+            } else {
+                let fix_bw_reg = REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2 + 1;
+                let fix_bw = self.bus.read_reg(fix_bw_reg)?;
+                let ready = status_o5 && (fix_bw & PANGO_DBA_ACTIVE_BIT) != 0;
+                (ready, fix_bw)
+            }
         } else {
             ((raw_status & 0x3) == 3, 0)
         };
@@ -1196,6 +1211,18 @@ impl<B: CaneBus> CaneOlt<B> {
                 serial: [0; 4],
                 eqd: 0,
             });
+        }
+        if let Some((cached_status, vendor, serial, eqd)) = cached {
+            if cached_status == raw_status {
+                return Ok(SlotObservation {
+                    slot,
+                    online_o5: true,
+                    raw_status,
+                    vendor,
+                    serial,
+                    eqd,
+                });
+            }
         }
         let sn_lo = self.bus.read_reg(base)?;
         let sn_hi = self.bus.read_reg(base + 1)?;
@@ -1332,6 +1359,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct MockCaneBus {
         pub regs: BTreeMap<u32, u32>,
+        pub reads: Vec<u32>,
         pub writes: Vec<(u32, u32)>,
         pub resets: Vec<(u32, u32)>,
     }
@@ -1350,6 +1378,7 @@ pub(crate) mod tests {
 
     impl CaneBus for MockCaneBus {
         fn read_reg(&mut self, addr: u32) -> io::Result<u32> {
+            self.reads.push(addr);
             Ok(*self.regs.get(&addr).unwrap_or(&0))
         }
 
@@ -1614,5 +1643,55 @@ pub(crate) mod tests {
         assert_eq!(pango.read_reg(REG_LED_CTRL).unwrap(), PANGO_LED_OFF);
         pango.set_led_online(true).unwrap();
         assert_eq!(pango.read_reg(REG_LED_CTRL).unwrap(), PANGO_LED_ONLINE_O5);
+    }
+
+    #[test]
+    fn poll_slot_with_cache_skips_redundant_sram_reads() {
+        let mut pango_bus = MockCaneBus::default();
+        pango_bus.regs.insert(REG_VERSION, 0x2309_1441);
+        // Logical slot 0 -> hw_slot 63: base=0x408fc, status=0x408ff, fix_bw=0x4047f.
+        let mut pango = CaneOlt::new(pango_bus);
+        assert_eq!(pango.detect_generation().unwrap(), FpgaGeneration::PangoGen1);
+
+        // Offline slot with check_stale_hold=false reads only status (1 reg, not 2).
+        pango.bus_mut().reads.clear();
+        let obs = pango.poll_slot_with_cache(0, None, false).unwrap();
+        assert!(!obs.online_o5);
+        assert_eq!(pango.bus().reads, vec![0x408ff]);
+
+        // Offline slot with check_stale_hold=true clears stale hold bit.
+        pango.bus_mut().regs.insert(0x4047f, PANGO_DBA_HOLD_BIT);
+        pango.bus_mut().reads.clear();
+        pango.bus_mut().writes.clear();
+        let obs = pango.poll_slot_with_cache(0, None, true).unwrap();
+        assert!(!obs.online_o5);
+        assert_eq!(pango.bus().reads, vec![0x408ff, 0x4047f]);
+        assert_eq!(pango.bus().writes, vec![(0x4047f, 0)]);
+
+        // Online slot with unchanged cached raw_status reuses SN/EqD without reading base..base+2.
+        let o5_status = 0x4004_0000;
+        pango.bus_mut().regs.insert(0x408fc, 0x1122_3344);
+        pango.bus_mut().regs.insert(0x408fd, 0x4857_5443); // "HWTC"
+        pango.bus_mut().regs.insert(0x408fe, 0x0000_5678);
+        pango.bus_mut().regs.insert(0x408ff, o5_status);
+        pango.bus_mut().regs.insert(0x4047f, PANGO_DBA_ACTIVE_BIT);
+        pango.bus_mut().reads.clear();
+        let cached = (o5_status, *b"HWTC", [0x11, 0x22, 0x33, 0x44], 0x5678);
+        let obs = pango.poll_slot_with_cache(0, Some(cached), false).unwrap();
+        assert!(obs.online_o5);
+        assert_eq!(&obs.vendor, b"HWTC");
+        assert_eq!(obs.serial, [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(obs.eqd, 0x5678);
+        assert_eq!(pango.bus().reads, vec![0x408ff, 0x4047f]);
+
+        // If raw_status changes, cache misses and SN/EqD are re-read.
+        pango.bus_mut().regs.insert(0x408ff, 0xc004_0000);
+        pango.bus_mut().reads.clear();
+        let obs = pango.poll_slot_with_cache(0, Some(cached), false).unwrap();
+        assert!(obs.online_o5);
+        assert_eq!(
+            pango.bus().reads,
+            vec![0x408ff, 0x4047f, 0x408fc, 0x408fd, 0x408fe]
+        );
     }
 }

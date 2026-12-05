@@ -67,6 +67,14 @@ impl PacketSocket {
         ignore_outgoing: bool,
         attach: impl FnOnce(i32) -> io::Result<()>,
     ) -> io::Result<Self> {
+        Self::open_protocol(name, 3, ignore_outgoing, attach)
+    }
+    pub(crate) fn open_protocol(
+        name: &str,
+        protocol: u16,
+        ignore_outgoing: bool,
+        attach: impl FnOnce(i32) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let name = CString::new(name).map_err(io::Error::other)?;
         let index = unsafe { if_nametoindex(name.as_ptr()) } as i32;
         if index == 0 {
@@ -92,7 +100,7 @@ impl PacketSocket {
         attach(fd)?;
         let address = Address {
             family: 17,
-            protocol: 3u16.to_be(),
+            protocol: protocol.to_be(),
             index,
             hatype: 0,
             kind: 0,

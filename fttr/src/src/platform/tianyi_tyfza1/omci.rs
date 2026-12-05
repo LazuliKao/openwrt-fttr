@@ -159,12 +159,48 @@ fn attach_omci_filter_and_promisc(fd: i32, iface: &str) -> io::Result<()> {
 
 pub(crate) type OmciQueues = Arc<Mutex<BTreeMap<u8, VecDeque<BaselineFrame>>>>;
 
+struct WakeFd(i32);
+
+impl WakeFd {
+    fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(fd))
+    }
+
+    fn raw(&self) -> i32 {
+        self.0
+    }
+
+    fn signal(&self) {
+        let one: u64 = 1;
+        let _ = unsafe {
+            libc::write(
+                self.0,
+                (&one as *const u64).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+}
+
+impl Drop for WakeFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
 /// Shared `fttr0` AF_PACKET OMCI socket + background RX demultiplexer.
 pub(crate) struct OmciHub {
     socket: Arc<PacketSocket>,
     queues: OmciQueues,
     generation: FpgaGeneration,
     stop: Arc<AtomicBool>,
+    wake: Arc<WakeFd>,
     rx_thread: Option<JoinHandle<()>>,
 }
 
@@ -175,26 +211,43 @@ impl OmciHub {
         generation: FpgaGeneration,
     ) -> io::Result<Self> {
         let iface_name = iface.to_owned();
-        let socket = Arc::new(PacketSocket::open_filtered(iface, true, |fd| {
-            attach_omci_filter_and_promisc(fd, &iface_name)
-        })?);
+        // Bind EtherType 0x8888 directly (matching stock libponrelay.so) so
+        // non-OMCI data frames on fttr0 never enter ptype_all / packet_rcv().
+        let socket = Arc::new(PacketSocket::open_protocol(
+            iface,
+            OMCI_ETHERTYPE,
+            true,
+            |fd| attach_omci_filter_and_promisc(fd, &iface_name),
+        )?);
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WakeFd::new()?);
         let rx_sock = socket.clone();
         let rx_queues = queues.clone();
         let rx_stop = stop.clone();
+        let rx_wake = wake.clone();
 
         let rx_thread = thread::Builder::new()
             .name("tyfza1-omci-rx".into())
             .spawn(move || {
                 let mut buf = [0u8; 256];
                 while !rx_stop.load(Ordering::Acquire) {
-                    let mut pfd = libc::pollfd {
-                        fd: rx_sock.raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
-                    if ready <= 0 {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: rx_sock.raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: rx_wake.raw(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                    if ready <= 0 || rx_stop.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if (pfds[0].revents & libc::POLLIN) == 0 {
                         continue;
                     }
                     loop {
@@ -230,6 +283,7 @@ impl OmciHub {
             queues,
             generation,
             stop,
+            wake,
             rx_thread: Some(rx_thread),
         })
     }
@@ -263,6 +317,7 @@ impl OmciHub {
 impl Drop for OmciHub {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake.signal();
         if let Some(handle) = self.rx_thread.take() {
             let _ = handle.join();
         }
