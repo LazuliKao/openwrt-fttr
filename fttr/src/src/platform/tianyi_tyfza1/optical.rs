@@ -23,6 +23,19 @@ const REG_I2C_OFF: u32 = 0x7b;
 const REG_I2C_RX: u32 = 0x7c;
 const REG_I2C_TX: u32 = 0x7d;
 
+const I2C_CMD_START: u32 = 1 << 0;
+const I2C_CMD_DATA_2BYTE: u32 = 1 << 1;
+
+const GN25L99_REG_TX_CTRL: u8 = 0x04;
+const GN25L99_REG_TX_STATUS: u8 = 0x17;
+const GN25L99_TX_CTRL_DIS_PIN_OVERRIDE: u8 = 1 << 0;
+const GN25L99_TX_CTRL_SW_DISABLE_MASK: u8 = (1 << 1) | (1 << 2);
+const GN25L99_TX_STATUS_FAULT_PIN: u8 = 1 << 0;
+const GN25L99_TX_STATUS_DIS_PIN: u8 = 1 << 1;
+const GN25L99_TX_STATUS_SHUTDOWN: u8 = 1 << 2;
+const GN25L99_TX_STATUS_LOW_MASK: u8 =
+    GN25L99_TX_STATUS_FAULT_PIN | GN25L99_TX_STATUS_DIS_PIN | GN25L99_TX_STATUS_SHUTDOWN;
+
 const UX3326S_ADDR_WRITE: u32 = 0xd0;
 const UX3326S_ADDR_READ: u32 = 0xd1;
 
@@ -450,6 +463,97 @@ pub fn bosa_read_reg_at<B: CaneBus>(
     )))
 }
 
+/// Performs an atomic 2-byte I2C register read (`REG_I2C_CMD = 0x03`), matching
+/// stock `libasicdrv.so` `drv_fpga_exti2c_read_word` / `libponrelay.so`
+/// `drv_gpon_fpga_exti2c_read_word`, avoiding torn MSB/LSB ADC readbacks across
+/// carry boundaries (e.g. `0x03ff <-> 0x0400`).
+pub fn bosa_read_word_at<B: CaneBus>(
+    olt: &mut CaneOlt<B>,
+    i2c_write_addr: u8,
+    reg: u8,
+) -> io::Result<u16> {
+    if olt.read_reg(REG_I2C_ERR)? != 0 {
+        olt.write_reg(REG_I2C_ERR, 1)?;
+    }
+    olt.write_reg(REG_I2C_BUS, 0)?;
+    olt.write_reg(REG_I2C_DEV, u32::from((i2c_write_addr & 0xfe) | 1))?;
+    olt.write_reg(REG_I2C_OFF, u32::from(reg))?;
+    olt.write_reg(REG_I2C_CMD, I2C_CMD_START | I2C_CMD_DATA_2BYTE)?;
+
+    for _ in 0..50 {
+        if (olt.read_reg(REG_I2C_CMD)? & I2C_CMD_START) == 0 {
+            break;
+        }
+        olt.bus_mut().sleep(Duration::from_micros(200));
+    }
+    for _ in 0..50 {
+        if olt.read_reg(REG_I2C_ERR)? == 0 {
+            return Ok((olt.read_reg(REG_I2C_RX)? & 0xffff) as u16);
+        }
+        olt.bus_mut().sleep(Duration::from_micros(200));
+    }
+    Err(io::Error::other(format!(
+        "OLT BOSA I2C (0x{i2c_write_addr:02x}) read word reg 0x{reg:02x} error"
+    )))
+}
+
+/// Synchronizes GN25L99 software TX control (`reg 0x04`) with the requested
+/// downlink laser state after `REG_TX_DISABLE (0x20)` has been written.
+///
+/// On hardware revisions where the physical GN25L99 `TX_DIS` pin remains held
+/// high even when `REG_TX_DISABLE = 0` (`reg 0x17 & 0x07 == 0x06`: no hardware
+/// TX fault, `TxDisPin = 1`, `TxShutdown = 1`), setting `reg 0x04 bit 0`
+/// (`DIS_PIN_OVERRIDE`) cleanly enables the calibrated bias/mod loops while
+/// preserving hardware eye-safety fault checks. Boards whose physical `TX_DIS`
+/// pin already tracks `REG_TX_DISABLE` (`reg 0x17 bit 1 == 0`) or any real
+/// hardware `TxFault` (`reg 0x17 bit 0 == 1`) are left untouched.
+pub fn sync_laser_tx_state<B: CaneBus>(olt: &mut CaneOlt<B>, enabled: bool) -> io::Result<()> {
+    let active = active_bosa_state()
+        .lock()
+        .map(|s| *s)
+        .unwrap_or(ActiveBosa {
+            chip_type: CHIP_TYPE_UX3326,
+            i2c_addr: UX3326S_ADDR_WRITE as u8,
+            ddm_cal: None,
+        });
+    sync_laser_tx_state_for(olt, active.chip_type, active.i2c_addr, enabled)
+}
+
+pub fn sync_laser_tx_state_for<B: CaneBus>(
+    olt: &mut CaneOlt<B>,
+    chip_type: u8,
+    i2c_addr: u8,
+    enabled: bool,
+) -> io::Result<()> {
+    if chip_type != CHIP_TYPE_GN25L99 {
+        return Ok(());
+    }
+
+    if enabled {
+        olt.bus_mut().sleep(Duration::from_millis(20));
+        let status = bosa_read_reg_at(olt, i2c_addr, GN25L99_REG_TX_STATUS)?;
+        if (status & GN25L99_TX_STATUS_LOW_MASK)
+            == (GN25L99_TX_STATUS_DIS_PIN | GN25L99_TX_STATUS_SHUTDOWN)
+        {
+            let cur = bosa_read_reg_at(olt, i2c_addr, GN25L99_REG_TX_CTRL)?;
+            let next = (cur & !GN25L99_TX_CTRL_SW_DISABLE_MASK) | GN25L99_TX_CTRL_DIS_PIN_OVERRIDE;
+            bosa_write_reg_at(olt, i2c_addr, GN25L99_REG_TX_CTRL, next)?;
+            olt.bus_mut().sleep(Duration::from_millis(20));
+            let after = bosa_read_reg_at(olt, i2c_addr, GN25L99_REG_TX_STATUS)?;
+            println!(
+                "[+] GN25L99 physical TX_DIS pin held high with REG_TX_DISABLE=0 (reg 0x17=0x{status:02x}); enabled software TX override (reg 0x04=0x{next:02x}, reg 0x17=0x{after:02x})."
+            );
+        }
+    } else {
+        let cur = bosa_read_reg_at(olt, i2c_addr, GN25L99_REG_TX_CTRL)?;
+        if (cur & GN25L99_TX_CTRL_DIS_PIN_OVERRIDE) != 0 {
+            let next = cur & !GN25L99_TX_CTRL_DIS_PIN_OVERRIDE;
+            bosa_write_reg_at(olt, i2c_addr, GN25L99_REG_TX_CTRL, next)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn ux3326s_write_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8, val: u8) -> io::Result<()> {
     let addr = active_bosa_state()
         .lock()
@@ -599,8 +703,15 @@ pub fn info() -> NativeCalibrationInfo {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     applied.applied &= factory_table.valid && applied.sha256 == factory_table.sha256;
+    let profile = if factory_table.chip_id == Some(CHIP_TYPE_GN25L99)
+        || super::fpga::detected_generation().is_some_and(|g| g.is_asic())
+    {
+        PlatformCalibrationProfile::Gn25l99Factory
+    } else {
+        PlatformCalibrationProfile::Ux3326sFactory
+    };
     NativeCalibrationInfo {
-        profile: PlatformCalibrationProfile::Ux3326sFactory,
+        profile,
         can_apply: factory_table.valid,
         can_upload: false,
         can_select: false,
@@ -674,16 +785,11 @@ pub fn read_raw_ddm_for<B: CaneBus>(
     if regs.select_page_zero {
         bosa_write_reg_at(olt, i2c_addr, 0x7f, 0x00)?;
     }
-    let read_u16 = |olt: &mut CaneOlt<B>, base_reg: u8| -> io::Result<u16> {
-        let hi = bosa_read_reg_at(olt, i2c_addr, base_reg)?;
-        let lo = bosa_read_reg_at(olt, i2c_addr, base_reg.wrapping_add(1))?;
-        Ok(u16::from_be_bytes([hi, lo]))
-    };
     Ok(Ux3326sRawDdm {
-        temp_raw: read_u16(olt, regs.temp)?,
-        vcc_raw: read_u16(olt, regs.vcc)?,
-        bias_raw: read_u16(olt, regs.bias)?,
-        tx_power_raw: read_u16(olt, regs.tx_power)?,
+        temp_raw: bosa_read_word_at(olt, i2c_addr, regs.temp)?,
+        vcc_raw: bosa_read_word_at(olt, i2c_addr, regs.vcc)?,
+        bias_raw: bosa_read_word_at(olt, i2c_addr, regs.bias)?,
+        tx_power_raw: bosa_read_word_at(olt, i2c_addr, regs.tx_power)?,
     })
 }
 
@@ -711,6 +817,7 @@ fn build_ddm_evidence(
     active: ActiveBosa,
     sample: Option<DdmSample>,
     now: Instant,
+    bus_label: &str,
 ) -> ([Option<f32>; 4], BTreeMap<String, MeasurementEvidence>) {
     let chip_name = chip_name_for_type(active.chip_type);
     let regs = ddm_registers_for_chip_type(active.chip_type);
@@ -725,7 +832,7 @@ fn build_ddm_evidence(
     let sample = sample.filter(|s| s.chip_type == active.chip_type);
     let Some(sample) = sample else {
         for (field, unit, reg) in channels {
-            let source = format!("{chip_name} FPGA-I2C reg 0x{reg:02x}/0x{:02x}", reg + 1);
+            let source = format!("{chip_name} {bus_label} reg 0x{reg:02x}/0x{:02x}", reg + 1);
             evidence.insert(
                 field.into(),
                 MeasurementEvidence::unavailable(&source, unit, "transceiver_sample_pending"),
@@ -737,7 +844,7 @@ fn build_ddm_evidence(
     let age = now.saturating_duration_since(sample.at);
     if age > DDM_SAMPLE_MAX_AGE {
         for (field, unit, reg) in channels {
-            let source = format!("{chip_name} FPGA-I2C reg 0x{reg:02x}/0x{:02x}", reg + 1);
+            let source = format!("{chip_name} {bus_label} reg 0x{reg:02x}/0x{:02x}", reg + 1);
             evidence.insert(
                 field.into(),
                 MeasurementEvidence::unavailable(&source, unit, "sample_expired"),
@@ -755,7 +862,7 @@ fn build_ddm_evidence(
 
     let Some(cal) = active.ddm_cal else {
         for ((field, unit, reg), raw) in channels.into_iter().zip(raws) {
-            let source = format!("{chip_name} FPGA-I2C reg 0x{reg:02x}/0x{:02x}", reg + 1);
+            let source = format!("{chip_name} {bus_label} reg 0x{reg:02x}/0x{:02x}", reg + 1);
             evidence.insert(
                 field.into(),
                 MeasurementEvidence::unavailable(
@@ -783,7 +890,7 @@ fn build_ddm_evidence(
         .zip(raws)
         .zip(values.into_iter().zip(slopes))
     {
-        let source = format!("{chip_name} FPGA-I2C reg 0x{reg:02x}/0x{:02x}", reg + 1);
+        let source = format!("{chip_name} {bus_label} reg 0x{reg:02x}/0x{:02x}", reg + 1);
         let ev = if val.is_some() {
             let mut ev = MeasurementEvidence::observed(&source, unit, format!("0x{raw:04x}"));
             ev.age_seconds = Some(age_secs);
@@ -815,7 +922,12 @@ pub fn snapshot_ddm_evidence() -> ([Option<f32>; 4], BTreeMap<String, Measuremen
             ddm_cal: None,
         });
     let sample = ddm_state().lock().ok().and_then(|g| *g);
-    build_ddm_evidence(active, sample, Instant::now())
+    let bus_label = if super::fpga::active_generation().is_asic() {
+        "ASIC-I2C"
+    } else {
+        "FPGA-I2C"
+    };
+    build_ddm_evidence(active, sample, Instant::now(), bus_label)
 }
 
 #[cfg(test)]
@@ -870,6 +982,7 @@ mod tests {
         inner: MockCaneBus,
         expected_addr: u32,
         i2c_regs: [u8; 256],
+        last_cmd: u32,
         writes: Vec<(u8, u8)>,
         reads: Vec<u8>,
     }
@@ -884,6 +997,7 @@ mod tests {
                 inner: MockCaneBus::new_ready(),
                 expected_addr,
                 i2c_regs: [0; 256],
+                last_cmd: 0,
                 writes: Vec::new(),
                 reads: Vec::new(),
             }
@@ -898,12 +1012,20 @@ mod tests {
             if addr == REG_I2C_RX {
                 let off = (self.inner.read_reg(REG_I2C_OFF)? & 0xff) as u8;
                 self.reads.push(off);
-                return Ok(u32::from(self.i2c_regs[off as usize]));
+                let hi = self.i2c_regs[off as usize];
+                if (self.last_cmd & I2C_CMD_DATA_2BYTE) != 0 {
+                    let lo = self.i2c_regs[off.wrapping_add(1) as usize];
+                    return Ok(u32::from(u16::from_be_bytes([hi, lo])));
+                }
+                return Ok(u32::from(hi));
             }
             self.inner.read_reg(addr)
         }
         fn write_reg(&mut self, addr: u32, val: u32) -> io::Result<()> {
             self.inner.write_reg(addr, val)?;
+            if addr == REG_I2C_CMD {
+                self.last_cmd = val;
+            }
             if addr == REG_I2C_CMD
                 && val == 1
                 && self.inner.read_reg(REG_I2C_DEV)? == self.expected_addr
@@ -1126,10 +1248,8 @@ mod tests {
         olt.bus_mut().reads.clear();
 
         let ddm = read_raw_ddm(&mut olt).unwrap();
-        assert_eq!(
-            olt.bus().reads,
-            vec![0x66, 0x67, 0x70, 0x71, 0x6a, 0x6b, 0x6c, 0x6d]
-        );
+        // GN25L99 uses atomic 2-byte I2C burst reads per 16-bit ADC register pair.
+        assert_eq!(olt.bus().reads, vec![0x66, 0x70, 0x6a, 0x6c]);
         assert_eq!(ddm.temp_raw, 35840);
         assert_eq!(ddm.vcc_raw, 33000);
         assert_eq!(ddm.bias_raw, 10000);
@@ -1158,10 +1278,8 @@ mod tests {
 
         let ddm = read_raw_ddm_for(&mut olt, CHIP_TYPE_TSO40201, 0xd0).unwrap();
         assert!(olt.bus().writes.is_empty());
-        assert_eq!(
-            olt.bus().reads,
-            vec![0x26, 0x27, 0x32, 0x33, 0x2a, 0x2b, 0x2c, 0x2d]
-        );
+        // TSO40201 uses atomic 2-byte I2C burst reads per 16-bit ADC register pair.
+        assert_eq!(olt.bus().reads, vec![0x26, 0x32, 0x2a, 0x2c]);
         assert_eq!(ddm.temp_raw, 0x1234);
         assert_eq!(ddm.vcc_raw, 0x80e8);
         assert_eq!(ddm.bias_raw, 0x3a98);
@@ -1205,10 +1323,19 @@ mod tests {
             chip_type: CHIP_TYPE_GN25L99,
             raw,
         };
-        let (vals, ev) = build_ddm_evidence(active, Some(fresh), now + Duration::from_secs(3));
+        let (vals, ev) = build_ddm_evidence(
+            active,
+            Some(fresh),
+            now + Duration::from_secs(3),
+            "ASIC-I2C",
+        );
         assert!(vals[0].is_some());
         assert!(vals[3].is_none());
         assert_eq!(ev["temperature_celsius"].age_seconds, Some(3));
+        assert_eq!(
+            ev["temperature_celsius"].source,
+            "GN25L99 ASIC-I2C reg 0x66/0x67"
+        );
         assert!(ev["tx_power_dbm"]
             .reason
             .as_deref()
@@ -1216,12 +1343,45 @@ mod tests {
             .starts_with("tx_power_non_positive"));
 
         // Sample older than DDM_SAMPLE_MAX_AGE must expire cleanly.
-        let (expired_vals, expired_ev) =
-            build_ddm_evidence(active, Some(fresh), now + DDM_SAMPLE_MAX_AGE + Duration::from_secs(1));
+        let (expired_vals, expired_ev) = build_ddm_evidence(
+            active,
+            Some(fresh),
+            now + DDM_SAMPLE_MAX_AGE + Duration::from_secs(1),
+            "ASIC-I2C",
+        );
         assert_eq!(expired_vals, [None, None, None, None]);
         assert_eq!(
             expired_ev["temperature_celsius"].reason.as_deref(),
             Some("sample_expired")
         );
+    }
+
+    #[test]
+    fn gn25l99_sync_laser_tx_overrides_stuck_tx_dis_pin_without_bypassing_faults() {
+        // 1. Physical TX_DIS stuck high (reg 0x17 = 0x06: TxDisPin=1, TxShutdown=1, TxFault=0):
+        //    enable sets reg 0x04 bit 0; disable clears it back to 0x00.
+        let mut olt = CaneOlt::new(I2cMock::with_addr(0xd0));
+        olt.bus_mut().i2c_regs[GN25L99_REG_TX_CTRL as usize] = 0x00;
+        olt.bus_mut().i2c_regs[GN25L99_REG_TX_STATUS as usize] = 0x06;
+        sync_laser_tx_state_for(&mut olt, CHIP_TYPE_GN25L99, 0xd0, true).unwrap();
+        assert_eq!(olt.bus().i2c_regs[GN25L99_REG_TX_CTRL as usize], 0x01);
+        assert_eq!(olt.bus().writes, vec![(GN25L99_REG_TX_CTRL, 0x01)]);
+
+        sync_laser_tx_state_for(&mut olt, CHIP_TYPE_GN25L99, 0xd0, false).unwrap();
+        assert_eq!(olt.bus().i2c_regs[GN25L99_REG_TX_CTRL as usize], 0x00);
+
+        // 2. Normal working hardware TX_DIS pin (reg 0x17 = 0x18): untouched.
+        let mut normal = CaneOlt::new(I2cMock::with_addr(0xd0));
+        normal.bus_mut().i2c_regs[GN25L99_REG_TX_CTRL as usize] = 0x00;
+        normal.bus_mut().i2c_regs[GN25L99_REG_TX_STATUS as usize] = 0x18;
+        sync_laser_tx_state_for(&mut normal, CHIP_TYPE_GN25L99, 0xd0, true).unwrap();
+        assert!(normal.bus().writes.is_empty());
+
+        // 3. Real hardware TxFault (reg 0x17 = 0x07): MUST NOT override eye-safety shutdown.
+        let mut fault = CaneOlt::new(I2cMock::with_addr(0xd0));
+        fault.bus_mut().i2c_regs[GN25L99_REG_TX_CTRL as usize] = 0x00;
+        fault.bus_mut().i2c_regs[GN25L99_REG_TX_STATUS as usize] = 0x07;
+        sync_laser_tx_state_for(&mut fault, CHIP_TYPE_GN25L99, 0xd0, true).unwrap();
+        assert!(fault.bus().writes.is_empty());
     }
 }

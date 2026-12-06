@@ -22,6 +22,8 @@ pub(super) fn snapshot(
             onu_us_fec: std::collections::BTreeMap::new(),
             data_path: &super::dataplane::data_path,
             fpga_status: super::firmware::get_fpga_status().to_string(),
+            olt_hardware_type: None,
+            olt_hardware_label: None,
             pon_mac: Some(super::pon_mac::snapshot()),
             optical_transceiver: super::fmcs::get_optical_status(),
             npu: Some(crate::npu::status()),

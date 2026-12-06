@@ -73,6 +73,7 @@ impl PlatformContext {
     }
     pub fn info(self) -> fttr_api::PlatformInfoReply {
         let descriptor = self.backend.descriptor();
+        let hardware = self.backend.hardware_identity();
         fttr_api::PlatformInfoReply {
             schema_version: 1,
             selection: fttr_api::PlatformSelection::Selected,
@@ -89,6 +90,10 @@ impl PlatformContext {
                 })
                 .collect(),
             operations: self.backend.operations(),
+            board_name: hardware.board_name,
+            olt_hardware_type: hardware.olt_hardware_type,
+            olt_hardware_label: hardware.olt_hardware_label,
+            is_asic: hardware.is_asic,
         }
     }
     pub(crate) fn backend(self) -> &'static dyn PlatformBackend {

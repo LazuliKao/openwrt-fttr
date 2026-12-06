@@ -75,6 +75,8 @@ fn status(onus: Vec<SubGatewayStatus>) -> StatusReply {
         provisioning: None,
         npu: None,
         fpga_status: "Ready".into(),
+        olt_hardware_type: None,
+        olt_hardware_label: None,
         pon_mac: None,
         switch_ports: Vec::new(),
         downstream: None,

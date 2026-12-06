@@ -48,6 +48,28 @@ pub enum FpgaGeneration {
     Umm1001mAsic,
 }
 
+impl FpgaGeneration {
+    pub const fn hardware_type(self) -> &'static str {
+        match self {
+            Self::PangoGen1 => "pango_gen1_fpga",
+            Self::CaneGen2 => "cane_gen2_fpga",
+            Self::Umm1001mAsic => "umm1001m_asic",
+        }
+    }
+
+    pub const fn hardware_label(self) -> &'static str {
+        match self {
+            Self::PangoGen1 => "Pango P2GL 2.5G FPGA",
+            Self::CaneGen2 => "Cane 2.5G FPGA",
+            Self::Umm1001mAsic => "UMM1001M 2.5G ASIC",
+        }
+    }
+
+    pub const fn is_asic(self) -> bool {
+        matches!(self, Self::Umm1001mAsic)
+    }
+}
+
 static ACTIVE_GENERATION: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_active_generation(generation: FpgaGeneration) {
@@ -59,20 +81,48 @@ pub fn set_active_generation(generation: FpgaGeneration) {
     ACTIVE_GENERATION.store(encoded, Ordering::Release);
 }
 
-pub fn active_generation() -> FpgaGeneration {
+fn board_indicates_asic() -> bool {
+    if let Ok(board) = fs::read_to_string("/tmp/sysinfo/board_name") {
+        let name = board.trim();
+        if name == "tianyi,tyfza1-4ge-asic" || name == "tianyi,tyfza1-2p5g-asic" {
+            return true;
+        }
+    }
+    if let Ok(compat) = fs::read("/proc/device-tree/compatible") {
+        if compat.split(|&b| b == 0).any(|entry| {
+            entry == b"tianyi,tyfza1-4ge-asic" || entry == b"tianyi,tyfza1-2p5g-asic"
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the detected OLT hardware generation when known (either already
+/// cached by the runtime, probed from `/dev/fpga_mdio`, or indicated by an
+/// `-asic` board compatible), or `None` if neither device nor board metadata
+/// is present.
+pub fn detected_generation() -> Option<FpgaGeneration> {
     match ACTIVE_GENERATION.load(Ordering::Acquire) {
-        1 => FpgaGeneration::PangoGen1,
-        2 => FpgaGeneration::CaneGen2,
-        3 => FpgaGeneration::Umm1001mAsic,
+        1 => Some(FpgaGeneration::PangoGen1),
+        2 => Some(FpgaGeneration::CaneGen2),
+        3 => Some(FpgaGeneration::Umm1001mAsic),
         _ => {
             if let Some(detected) = probe_loaded_generation() {
                 set_active_generation(detected);
-                detected
+                Some(detected)
+            } else if board_indicates_asic() {
+                set_active_generation(FpgaGeneration::Umm1001mAsic);
+                Some(FpgaGeneration::Umm1001mAsic)
             } else {
-                FpgaGeneration::CaneGen2
+                None
             }
         }
     }
+}
+
+pub fn active_generation() -> FpgaGeneration {
+    detected_generation().unwrap_or(FpgaGeneration::CaneGen2)
 }
 
 pub fn probe_loaded_generation() -> Option<FpgaGeneration> {

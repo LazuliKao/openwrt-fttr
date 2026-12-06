@@ -4,7 +4,7 @@ use crate::{
     controller::inventory::WorkerRequest,
     platform::{
         adapter::{PlatformAdapter, PlatformDescriptor},
-        backend::{PlatformBackend, PlatformDiagnostics},
+        backend::{PlatformBackend, PlatformDiagnostics, PlatformHardwareIdentity},
         context::{ChannelGuard, ManagementLease, PlatformContext},
         openwrt::wake::Wake,
         resources::Resources,
@@ -27,15 +27,36 @@ impl PlatformBackend for Tyfza1 {
     }
 
     fn operations(&self) -> fttr_api::PlatformOperations {
+        let calibration_profile = if super::fpga::detected_generation()
+            .is_some_and(|g| g.is_asic())
+        {
+            fttr_api::PlatformCalibrationProfile::Gn25l99Factory
+        } else {
+            fttr_api::PlatformCalibrationProfile::Ux3326sFactory
+        };
         fttr_api::PlatformOperations {
             optical_control: true,
             transceiver_telemetry: true,
             fpga_diagnostics: true,
             bosa_diagnostics: true,
-            calibration_profile: Some(fttr_api::PlatformCalibrationProfile::Ux3326sFactory),
+            calibration_profile: Some(calibration_profile),
             npu_offload: false,
             omci_mib: true,
             downstream_fec: false,
+        }
+    }
+
+    fn hardware_identity(&self) -> PlatformHardwareIdentity {
+        let board_name = std::fs::read_to_string("/tmp/sysinfo/board_name")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let generation = super::fpga::detected_generation();
+        PlatformHardwareIdentity {
+            board_name,
+            olt_hardware_type: generation.map(|g| g.hardware_type().to_owned()),
+            olt_hardware_label: generation.map(|g| g.hardware_label().to_owned()),
+            is_asic: generation.map(|g| g.is_asic()),
         }
     }
 

@@ -11,6 +11,18 @@ pub struct PlatformInfoReply {
     pub model: String,
     pub onus: Vec<PlatformOnuResource>,
     pub operations: PlatformOperations,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub board_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub olt_hardware_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub olt_hardware_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub is_asic: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +59,7 @@ pub struct PlatformOperations {
 pub enum PlatformCalibrationProfile {
     Ux3326,
     Ux3326sFactory,
+    Gn25l99Factory,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,6 +75,12 @@ pub struct StatusReply {
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub onu_pinning: Option<crate::OnuPinning>,
     pub fpga_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub olt_hardware_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub olt_hardware_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub pon_mac: Option<crate::PonMacStatus>,
