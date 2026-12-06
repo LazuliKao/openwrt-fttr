@@ -78,8 +78,24 @@ mod tests {
     fn tianyi_tyfza1_descriptor_matches_verified_dts_identity() {
         let descriptor = Tyfza1::DESCRIPTOR;
         assert_eq!(descriptor.id, PlatformId::TianyiTyfza1);
-        assert_eq!(descriptor.device_tree_compatibles, &["tianyi,tyfza1-2p5g"]);
-        assert_eq!(descriptor.board_names, &["tianyi,tyfza1-2p5g"]);
+        assert_eq!(
+            descriptor.device_tree_compatibles,
+            &[
+                "tianyi,tyfza1-2p5g",
+                "tianyi,tyfza1-4ge",
+                "tianyi,tyfza1-2p5g-asic",
+                "tianyi,tyfza1-4ge-asic",
+            ]
+        );
+        assert_eq!(
+            descriptor.board_names,
+            &[
+                "tianyi,tyfza1-2p5g",
+                "tianyi,tyfza1-4ge",
+                "tianyi,tyfza1-2p5g-asic",
+                "tianyi,tyfza1-4ge-asic",
+            ]
+        );
         assert_eq!(descriptor.identification, IdentificationStatus::Verified);
         assert_eq!(descriptor.implementation, PlatformImplementation::Runtime);
     }

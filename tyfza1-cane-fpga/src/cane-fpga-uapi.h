@@ -27,6 +27,7 @@ struct cane_fpga_reg {
 #define CANE_FPGA_STATUS_HAS_SPI	(1U << 2)
 #define CANE_FPGA_STATUS_HAS_CAL_NVMEM	(1U << 3)
 #define CANE_FPGA_STATUS_LOADING	(1U << 4)
+#define CANE_FPGA_STATUS_ASIC		(1U << 5)
 
 struct cane_fpga_status {
 	__u32 flags;

@@ -1,10 +1,10 @@
 //! Tianyi TYFZA1 Cane 2.5G FPGA & UX3326S hardware diagnostics.
 use super::{
     fpga::{
-        is_pango_gen1_version, is_valid_version, CaneBus, CaneDevice, CaneOlt, REG_DS_GEM_BASE,
-        REG_FPGA_DEVICE, REG_GPON_CTRL, REG_LED_CTRL, REG_MODE, REG_OMCI_MODE, REG_PANGO_DBA_BASE,
-        REG_PLOAM_RX_PTR, REG_SLOT_DBA_BASE, REG_SLOT_STATE_BASE, REG_TX_DISABLE, REG_US_GEM_BASE,
-        REG_VERSION, REG_XGMAC_CTRL, STATUS_DONE,
+        is_valid_version, CaneBus, CaneDevice, CaneOlt, FpgaGeneration, REG_ASIC_CHIP_ID,
+        REG_DS_GEM_BASE, REG_FPGA_DEVICE, REG_GPON_CTRL, REG_LED_CTRL, REG_MODE, REG_OMCI_MODE,
+        REG_PANGO_DBA_BASE, REG_PLOAM_RX_PTR, REG_SLOT_DBA_BASE, REG_SLOT_STATE_BASE,
+        REG_TX_DISABLE, REG_US_GEM_BASE, REG_VERSION, REG_XGMAC_CTRL, STATUS_ASIC, STATUS_DONE,
     },
     optical,
 };
@@ -61,6 +61,13 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
 
     fn load_bitstream(&self, path: &Path) -> io::Result<()> {
         let mut dev = CaneDevice::open()?;
+        let st = dev.status()?;
+        if (st.flags & STATUS_ASIC) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "UMM1001M FTTR OLT ASIC does not use an SPI FPGA bitstream",
+            ));
+        }
         let end = dev.load_bitstream_path(path, true)?;
         if !is_valid_version(end.fpga_version) {
             return Err(io::Error::new(
@@ -76,6 +83,9 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
 
     fn firmware_status(&self) -> String {
         match CaneDevice::open().and_then(|dev| dev.status()) {
+            Ok(st) if (st.flags & STATUS_ASIC) != 0 => {
+                format!("asic_ready (UMM1001M 0x{:08x})", st.fpga_version)
+            }
             Ok(st) if (st.flags & STATUS_DONE) != 0 && is_valid_version(st.fpga_version) => {
                 format!("ready (0x{:08x})", st.fpga_version)
             }
@@ -181,14 +191,16 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
         .as_millis() as u64;
 
     let mut raw_registers = BTreeMap::new();
-    let version = olt.read_reg(REG_VERSION)?;
-    raw_registers.insert("fpga_version".into(), version);
-    let pango_gen1 = is_pango_gen1_version(version);
-    let generation = if pango_gen1 {
-        super::fpga::FpgaGeneration::PangoGen1
+    let generation = olt.detect_generation()?;
+    let pango_gen1 = generation == FpgaGeneration::PangoGen1;
+    let is_asic = generation == FpgaGeneration::Umm1001mAsic;
+    let raw_version = olt.read_reg(REG_VERSION)?;
+    let version = if is_asic && !is_valid_version(raw_version) {
+        super::fpga::ASIC_CHIP_ID_UMM1001M
     } else {
-        super::fpga::FpgaGeneration::CaneGen2
+        raw_version
     };
+    raw_registers.insert("fpga_version".into(), version);
 
     let base_regs = [
         ("fpga_device", REG_FPGA_DEVICE),
@@ -205,8 +217,9 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
         raw_registers.insert(name.into(), olt.read_reg(addr)?);
     }
     if !pango_gen1 {
-        // Cane Gen2 APB SerDes status window (unmapped on Pango P2GL Gen1).
+        // Cane Gen2 / UMM1001M APB SerDes status window (unmapped on Pango P2GL Gen1).
         for (name, addr) in [
+            ("asic_chip_id", REG_ASIC_CHIP_ID),
             ("wtg_serdes_sts", 0x00c0_8008),
             ("pon_serdes_sts", 0x00c0_c5c0),
         ] {
@@ -257,7 +270,7 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
             scope: format!("slot:{slot}"),
         });
 
-        let status_word = if pango_gen1 {
+        let status_word = if pango_gen1 || is_asic {
             ((up_st >> 16) & 0xffff) as u16
         } else {
             (up_st & 0xffff) as u16
@@ -291,10 +304,16 @@ pub(crate) fn read_fpga_snapshot<B: CaneBus>(
     } else {
         (gpon_ctrl & 0x4) != 0
     };
-    let limitations = if pango_gen1 {
-        "Pango P2GL Gen1 FPGA direct/indirect MDIO snapshot; lob holds slot status high 16 bits and bip holds EqD low 16 bits"
-    } else {
-        "Cane 2.5G Gen2 FPGA direct/indirect MDIO snapshot; lob holds slot status low 16 bits and bip holds EqD low 16 bits"
+    let limitations = match generation {
+        FpgaGeneration::PangoGen1 => {
+            "Pango P2GL Gen1 FPGA direct/indirect MDIO snapshot; lob holds slot status high 16 bits and bip holds EqD low 16 bits"
+        }
+        FpgaGeneration::Umm1001mAsic => {
+            "UMM1001M FTTR OLT ASIC direct/indirect MDIO snapshot; lob holds slot status high 16 bits and bip holds EqD low 16 bits"
+        }
+        FpgaGeneration::CaneGen2 => {
+            "Cane 2.5G Gen2 FPGA direct/indirect MDIO snapshot; lob holds slot status low 16 bits and bip holds EqD low 16 bits"
+        }
     };
 
     Ok(FpgaSnapshot {
@@ -368,5 +387,27 @@ mod tests {
         assert!(!snap.raw_registers.contains_key("pon_serdes_sts"));
         assert_eq!(snap.onus[0].lob, 0xc03f);
         assert_eq!(snap.onus[0].bip, 0x0953);
+    }
+
+    #[test]
+    fn fpga_snapshot_reads_umm1001m_asic_registers_and_high_status_bits() {
+        let mut bus = MockCaneBus::default();
+        bus.regs.insert(REG_ASIC_CHIP_ID, 0xa000_9690);
+        bus.regs.insert(REG_GPON_CTRL, 0x4);
+        bus.regs.insert(REG_SLOT_STATE_BASE + 3, 0x4008_0000); // O5 active
+        bus.regs.insert(REG_SLOT_STATE_BASE + 2, 0x0555);
+        bus.regs.insert(REG_SLOT_DBA_BASE, 0x003c_003c);
+        bus.regs.insert(REG_SLOT_DBA_BASE + 4, 0x0000_4bf0);
+
+        let mut olt = CaneOlt::new(bus);
+        let snap =
+            read_fpga_snapshot(&FpgaDiagnosticRequest { onu_id: Some(0) }, &mut olt).unwrap();
+        assert!(snap.main_bandwidth_enabled);
+        assert!(snap.limitations.contains("UMM1001M"));
+        assert_eq!(snap.raw_registers.get("asic_chip_id"), Some(&0xa000_9690));
+        assert_eq!(snap.onus[0].lob, 0x4008);
+        assert_eq!(snap.onus[0].bip, 0x0555);
+        assert_eq!(snap.onus[0].management.bandwidth_raw, 0x003c_003c);
+        assert_eq!(snap.onus[0].business.bandwidth_raw, 0x0000_4bf0);
     }
 }

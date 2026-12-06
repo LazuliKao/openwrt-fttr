@@ -86,7 +86,9 @@ pub const fn pango_vid(slot: u8) -> u16 {
 fn expected_inner_binding(slot: u8, generation: FpgaGeneration) -> (String, u16) {
     match generation {
         FpgaGeneration::PangoGen1 => (NNI_IFACE.to_string(), pango_vid(slot)),
-        FpgaGeneration::CaneGen2 => (outer_iface_name(slot), INNER_CTAG_VID),
+        FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic => {
+            (outer_iface_name(slot), INNER_CTAG_VID)
+        }
     }
 }
 
@@ -366,7 +368,10 @@ pub fn prepare_ports(stopping: &AtomicBool, generation: FpgaGeneration) -> io::R
         let expected_vid_str = expected_vid.to_string();
         let outer = outer_iface_name(entry.onu_id);
 
-        if generation == FpgaGeneration::CaneGen2 {
+        if matches!(
+            generation,
+            FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic
+        ) {
             let svid = outer_vid(entry.onu_id).to_string();
             let outer_sys = format!("/sys/class/net/{outer}");
             if Path::new(&outer_sys).exists() {

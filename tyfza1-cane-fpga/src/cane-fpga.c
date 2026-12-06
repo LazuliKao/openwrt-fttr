@@ -62,6 +62,8 @@ static inline bool cane_version_valid(u32 version)
 #define CANE_PANGO_SRAM_RETRIES		100
 #define CANE_REG_FPGA_DEVICE		0x00000003U
 #define CANE_GEN2_MIN_VERSION		0x24000000U
+#define CANE_REG_ASIC_CHIP_ID		0x00c00044U
+#define CANE_ASIC_CHIP_ID_UMM1001M	0x9690U
 
 /* DesignWare APB SSI (DW-SPI0) register offsets for bitstream streaming. */
 #define DW_SPI_CTRLR0			0x00
@@ -103,6 +105,7 @@ struct cane_fpga {
 	struct file *load_owner;
 	u32 load_bytes;
 	u32 fpga_version;
+	bool is_asic;
 	bool present;
 };
 
@@ -199,10 +202,29 @@ static int cane_poll_indirect_ready(struct cane_fpga *fpga, u32 ready_bit)
 	return 0;
 }
 
+static bool cane_detect_asic_locked(struct cane_fpga *fpga)
+{
+	u32 chip_id = 0;
+
+	if (fpga->is_asic)
+		return true;
+	if (fpga->done_gpio && gpiod_get_value_cansleep(fpga->done_gpio) > 0 &&
+	    cane_version_valid(fpga->fpga_version))
+		return false;
+	if (cane_mdio_read_direct(fpga, CANE_REG_ASIC_CHIP_ID, &chip_id) == 0 &&
+	    (chip_id & 0xffffU) == CANE_ASIC_CHIP_ID_UMM1001M) {
+		fpga->is_asic = true;
+		return true;
+	}
+	return false;
+}
+
 static bool cane_is_gen1_direct_sram(struct cane_fpga *fpga)
 {
 	u32 ver = fpga->fpga_version;
 
+	if (fpga->is_asic)
+		return false;
 	if (!cane_version_valid(ver)) {
 		if (cane_mdio_read_direct(fpga, CANE_REG_VERSION, &ver) == 0 &&
 		    cane_version_valid(ver))
@@ -263,10 +285,24 @@ static int cane_reg_read_locked(struct cane_fpga *fpga, u32 addr, u32 *val)
 
 	if (!cane_fpga_indirect_info(addr, &ready_bit, &readback_reg)) {
 		ret = cane_mdio_read_direct(fpga, addr, val);
-		if (ret == 0 && addr == CANE_REG_VERSION && cane_version_valid(*val))
-			fpga->fpga_version = *val;
+		if (ret == 0) {
+			if (addr == CANE_REG_VERSION && cane_version_valid(*val))
+				fpga->fpga_version = *val;
+			else if (addr == CANE_REG_ASIC_CHIP_ID &&
+				 (*val & 0xffffU) == CANE_ASIC_CHIP_ID_UMM1001M)
+				fpga->is_asic = true;
+		}
 		return ret;
 	}
+
+	/*
+	 * UMM1001M ASIC (V1.0.5+) returns GPON MAC SRAM data directly on the
+	 * addressed register with per-window 0x40040 ACK polling (bit 1 for
+	 * 0x40400, bit 0 for 0x40800, bit 2 for 0x41000); it does not implement
+	 * the Cane Gen2 0x40072/0x40073/0x40074 readback aliases.
+	 */
+	if (cane_detect_asic_locked(fpga))
+		return cane_pango_sram_read_locked(fpga, addr, ready_bit, val);
 
 	if (cane_is_gen1_direct_sram(fpga)) {
 		if (ready_bit == CANE_IND_READY_410)
@@ -290,6 +326,9 @@ static int cane_reg_write_locked(struct cane_fpga *fpga, u32 addr, u32 val)
 
 	if (!cane_fpga_indirect_info(addr, &ready_bit, &readback_reg))
 		return cane_mdio_write_direct(fpga, addr, val);
+
+	if (cane_detect_asic_locked(fpga))
+		return cane_pango_sram_write_locked(fpga, addr, val, ready_bit);
 
 	if (cane_is_gen1_direct_sram(fpga)) {
 		if (ready_bit == CANE_IND_READY_410)
@@ -352,6 +391,8 @@ static u32 cane_status_flags_locked(struct cane_fpga *fpga)
 		flags |= CANE_FPGA_STATUS_HAS_CAL_NVMEM;
 	if (fpga->load_owner)
 		flags |= CANE_FPGA_STATUS_LOADING;
+	if (fpga->is_asic)
+		flags |= CANE_FPGA_STATUS_ASIC;
 	return flags;
 }
 
@@ -361,9 +402,14 @@ static int cane_ioctl_get_status_locked(struct cane_fpga *fpga,
 	u32 version = 0;
 
 	memset(st, 0, sizeof(*st));
+	if (!fpga->load_owner) {
+		cane_detect_asic_locked(fpga);
+		if (cane_reg_read_locked(fpga, CANE_REG_VERSION, &version) == 0)
+			st->fpga_version = version;
+		if (fpga->is_asic && !cane_version_valid(st->fpga_version))
+			st->fpga_version = CANE_ASIC_CHIP_ID_UMM1001M;
+	}
 	st->flags = cane_status_flags_locked(fpga);
-	if (!fpga->load_owner && cane_reg_read_locked(fpga, CANE_REG_VERSION, &version) == 0)
-		st->fpga_version = version;
 	return 0;
 }
 
@@ -384,6 +430,7 @@ static int cane_ioctl_reset_pulse_locked(struct cane_fpga *fpga,
 	gpiod_direction_output(fpga->prog_b_gpio, 1);
 	if (req->settle_ms)
 		msleep(req->settle_ms);
+	fpga->fpga_version = 0;
 	return 0;
 }
 
@@ -399,14 +446,27 @@ static int cane_ioctl_load_begin_locked(struct cane_fpga *fpga,
 
 	if (req->reserved || (req->flags & ~CANE_FPGA_LOAD_FORCE))
 		return -EINVAL;
-	if (!fpga->spi_base || !fpga->enable_gpio || !fpga->init_b_gpio ||
-	    !fpga->done_gpio || !fpga->prog_b_gpio)
-		return -EOPNOTSUPP;
 	if (fpga->load_owner)
 		return -EBUSY;
 
 	req->already_loaded = 0;
 	req->fpga_version = 0;
+
+	if (cane_detect_asic_locked(fpga)) {
+		if (req->flags & CANE_FPGA_LOAD_FORCE)
+			return -EOPNOTSUPP;
+		req->already_loaded = 1;
+		if (cane_reg_read_locked(fpga, CANE_REG_VERSION, &version) == 0 &&
+		    cane_version_valid(version))
+			req->fpga_version = version;
+		else
+			req->fpga_version = CANE_ASIC_CHIP_ID_UMM1001M;
+		return 0;
+	}
+
+	if (!fpga->spi_base || !fpga->enable_gpio || !fpga->init_b_gpio ||
+	    !fpga->done_gpio || !fpga->prog_b_gpio)
+		return -EOPNOTSUPP;
 
 	if (!(req->flags & CANE_FPGA_LOAD_FORCE) &&
 	    gpiod_get_value_cansleep(fpga->done_gpio) > 0 &&
@@ -852,9 +912,14 @@ static int cane_fpga_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_put_bus;
 
+	mutex_lock(&fpga->lock);
+	cane_detect_asic_locked(fpga);
+	mutex_unlock(&fpga->lock);
+
 	platform_set_drvdata(pdev, fpga);
-	dev_info(dev, "registered /dev/%s (mdio phy 0x%02x, spi %s)\n",
+	dev_info(dev, "registered /dev/%s (mdio phy 0x%02x, %s, spi %s)\n",
 		 fpga->misc.name, fpga->mdio_addr,
+		 fpga->is_asic ? "UMM1001M ASIC" : "FPGA",
 		 fpga->spi_base ? "enabled" : "absent");
 	return 0;
 

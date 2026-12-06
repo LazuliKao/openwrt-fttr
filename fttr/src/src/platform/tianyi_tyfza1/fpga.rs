@@ -16,6 +16,8 @@ use std::{
 pub const DEVICE_PATH: &str = "/dev/fpga_mdio";
 pub const EXPECTED_VERSION: u32 = 0x2402_2300;
 pub const GEN2_MIN_VERSION: u32 = 0x2400_0000;
+pub const REG_ASIC_CHIP_ID: u32 = 0x00c0_0044;
+pub const ASIC_CHIP_ID_UMM1001M: u32 = 0x9690;
 pub const MAX_SLOTS: u8 = 16;
 pub const PANGO_GEN1_MAX_HW_SLOT: u8 = 63;
 
@@ -24,6 +26,12 @@ pub const PANGO_GEN1_MAX_HW_SLOT: u8 = 63;
 /// than a dead/floating MDIO bus word.
 pub const fn is_valid_version(version: u32) -> bool {
     version != 0 && version != u32::MAX && version != 0x0000_ffff && version != 0xffff_0000
+}
+
+/// Returns true when MDIO `0x00c0_0044[15:0]` matches the UMM1001M hardwired
+/// FTTR mini-OLT ASIC (`0x9690`, stock `drv_get_miniolt_chiptype() == 3`).
+pub const fn is_umm1001m_chip_id(reg_val: u32) -> bool {
+    (reg_val & 0xffff) == ASIC_CHIP_ID_UMM1001M
 }
 
 /// Returns true for Gen1 Pango P2GL / Xilinx A7 bitstreams (`0x23xxxxxx`) that
@@ -37,6 +45,7 @@ pub const fn is_pango_gen1_version(version: u32) -> bool {
 pub enum FpgaGeneration {
     PangoGen1,
     CaneGen2,
+    Umm1001mAsic,
 }
 
 static ACTIVE_GENERATION: AtomicU8 = AtomicU8::new(0);
@@ -45,6 +54,7 @@ pub fn set_active_generation(generation: FpgaGeneration) {
     let encoded = match generation {
         FpgaGeneration::PangoGen1 => 1,
         FpgaGeneration::CaneGen2 => 2,
+        FpgaGeneration::Umm1001mAsic => 3,
     };
     ACTIVE_GENERATION.store(encoded, Ordering::Release);
 }
@@ -53,6 +63,7 @@ pub fn active_generation() -> FpgaGeneration {
     match ACTIVE_GENERATION.load(Ordering::Acquire) {
         1 => FpgaGeneration::PangoGen1,
         2 => FpgaGeneration::CaneGen2,
+        3 => FpgaGeneration::Umm1001mAsic,
         _ => {
             if let Some(detected) = probe_loaded_generation() {
                 set_active_generation(detected);
@@ -67,6 +78,9 @@ pub fn active_generation() -> FpgaGeneration {
 pub fn probe_loaded_generation() -> Option<FpgaGeneration> {
     let dev = CaneDevice::open().ok()?;
     let st = dev.status().ok()?;
+    if (st.flags & STATUS_ASIC) != 0 {
+        return Some(FpgaGeneration::Umm1001mAsic);
+    }
     if (st.flags & STATUS_DONE) == 0 || !is_valid_version(st.fpga_version) {
         return None;
     }
@@ -77,16 +91,16 @@ pub fn probe_loaded_generation() -> Option<FpgaGeneration> {
     })
 }
 
-/// Maps logical slot `0..15` to the FPGA hardware ONU slot index.
+/// Maps logical slot `0..15` to the FPGA/ASIC hardware ONU slot index.
 ///
-/// - Cane Gen2 (`0x2402_2300+`): ascending `0..=15` (`hw_slot = slot`).
+/// - Cane Gen2 (`0x2402_2300+`) and UMM1001M ASIC (`0x9690`): ascending `0..=15` (`hw_slot = slot`).
 /// - Pango P2GL Gen1 (`0x23xxxxxx`): descending `63..=48` (`hw_slot = 63 - slot`),
 ///   matching stock `fpga_onu_state_polling` (`0x3f` down to `0`) and
 ///   `EXTERNAL_SWITCH_PVID_START = 304` (`256 + 48 ..= 256 + 63`).
 pub const fn hw_slot_for(generation: FpgaGeneration, logical_slot: u8) -> u8 {
     match generation {
         FpgaGeneration::PangoGen1 => PANGO_GEN1_MAX_HW_SLOT.saturating_sub(logical_slot),
-        FpgaGeneration::CaneGen2 => logical_slot,
+        FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic => logical_slot,
     }
 }
 
@@ -99,7 +113,7 @@ pub const fn logical_slot_for(generation: FpgaGeneration, hw_slot: u8) -> Option
             }
             PANGO_GEN1_MAX_HW_SLOT - hw_slot
         }
-        FpgaGeneration::CaneGen2 => hw_slot,
+        FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic => hw_slot,
     };
     if logical < MAX_SLOTS {
         Some(logical)
@@ -122,6 +136,7 @@ pub const STATUS_DONE: u32 = 1 << 1;
 pub const STATUS_HAS_SPI: u32 = 1 << 2;
 pub const STATUS_HAS_CAL_NVMEM: u32 = 1 << 3;
 pub const STATUS_LOADING: u32 = 1 << 4;
+pub const STATUS_ASIC: u32 = 1 << 5;
 
 pub const LOAD_FORCE: u32 = 1 << 0;
 pub const CAL_MAX_BYTES: usize = 1024;
@@ -175,7 +190,10 @@ pub const REG_PRBS_TESTMODE: u32 = 0x0004_0023;
 pub const REG_GPON_DBA_UNLOCK: u32 = 0x0004_0024;
 pub const REG_RSSI_TD_TW: u32 = 0x0004_0029;
 pub const REG_SEED_CTRL: u32 = 0x0004_0060;
+pub const REG_GPON_INTR_CLR: u32 = 0x0004_0060;
+pub const REG_GPON_INTR_MASK: u32 = 0x0004_0064;
 pub const REG_SEED_SRC: u32 = 0x0004_0068;
+pub const REG_GPON_INTR_STS: u32 = 0x0004_0068;
 pub const REG_PLOAM_RX_PTR: u32 = 0x0004_00f0;
 pub const REG_PANGO_DBA_BASE: u32 = 0x0004_0400;
 pub const REG_SLOT_STATE_BASE: u32 = 0x0004_0800;
@@ -388,14 +406,29 @@ impl SlotObservation {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthSummary {
     pub version: u32,
     pub fpga_device: u32,
     pub pango_gen1: bool,
+    pub generation: FpgaGeneration,
     pub status: u32,
     pub digest: [u32; 4],
     pub ciphertext_source: String,
+}
+
+impl Default for AuthSummary {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            fpga_device: 0,
+            pango_gen1: false,
+            generation: FpgaGeneration::CaneGen2,
+            status: 0,
+            digest: [0; 4],
+            ciphertext_source: String::new(),
+        }
+    }
 }
 
 // Default Cane Gen2 authentication key words (written to 0x57 down to 0x50).
@@ -709,6 +742,12 @@ impl<B: CaneBus> CaneOlt<B> {
         if let Some(generation) = self.generation {
             return Ok(generation);
         }
+        if let Ok(chip_id) = self.bus.read_reg(REG_ASIC_CHIP_ID) {
+            if is_umm1001m_chip_id(chip_id) {
+                self.generation = Some(FpgaGeneration::Umm1001mAsic);
+                return Ok(FpgaGeneration::Umm1001mAsic);
+            }
+        }
         let ver = self.read_version()?;
         let generation = if is_pango_gen1_version(ver) {
             FpgaGeneration::PangoGen1
@@ -721,6 +760,10 @@ impl<B: CaneBus> CaneOlt<B> {
 
     pub fn is_pango_gen1(&mut self) -> io::Result<bool> {
         Ok(self.detect_generation()? == FpgaGeneration::PangoGen1)
+    }
+
+    pub fn is_umm1001m_asic(&mut self) -> io::Result<bool> {
+        Ok(self.detect_generation()? == FpgaGeneration::Umm1001mAsic)
     }
 
     pub fn bus(&self) -> &B {
@@ -794,13 +837,67 @@ impl<B: CaneBus> CaneOlt<B> {
         self.authenticate_and_pre_reset_with_key(None, "default")
     }
 
-    /// FPGA authentication, pre-reset, and core mode setup with an explicit
+    /// FPGA/ASIC authentication, pre-reset, and core mode setup with an explicit
     /// per-device 256-bit `HW_OLTFPGA_CIPHERTEXT` key (written to `0x57..=0x50`).
     pub fn authenticate_and_pre_reset_with_key(
         &mut self,
         ciphertext: Option<[u32; 8]>,
         ciphertext_source: &str,
     ) -> io::Result<AuthSummary> {
+        if let Ok(chip_id) = self.bus.read_reg(REG_ASIC_CHIP_ID) {
+            if is_umm1001m_chip_id(chip_id) {
+                self.generation = Some(FpgaGeneration::Umm1001mAsic);
+
+                // Exact stock V1.0.5 `onuinfo` (`chiptype == 3`) bringup:
+                // disable laser -> GPIO 138 (`0x8a`) hard reset pulse (1ms low,
+                // 500ms settle) -> keep laser off -> OLT_ASIC_IO_MUX -> soft reset
+                // -> ETH_WorkMode=6 (2.5G HSGMII). No per-device FPGA ciphertext
+                // authentication is required on the hardwired UMM1001M ASIC.
+                self.set_tx_enabled(false)?;
+                match self.bus.reset_pulse(1, 500) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+                    Err(err) => return Err(err),
+                }
+                self.set_tx_enabled(false)?;
+
+                self.bus.write_reg(0x00c0_0018, 0x0000_4e15)?;
+                self.bus.write_reg(0x00c0_001c, 0)?;
+                self.bus.write_reg(0x00c0_0020, 0)?;
+                let _io_mux = self.bus.read_reg(0x00c0_0024)?;
+                self.bus.write_reg(REG_ASIC_CHIP_ID, 0xa000_0000)?;
+
+                self.bus.write_reg(REG_SOFT_RESET, 0)?;
+                self.bus.sleep(Duration::from_millis(100));
+                self.bus.write_reg(REG_SOFT_RESET, 1)?;
+                self.bus.sleep(Duration::from_millis(50));
+                self.bus.write_reg(REG_MODE, 6)?;
+
+                let raw_ver = self.read_version().unwrap_or(0);
+                let version = if is_valid_version(raw_ver) {
+                    raw_ver
+                } else {
+                    ASIC_CHIP_ID_UMM1001M
+                };
+                let digest = [
+                    self.bus.read_reg(0x58).unwrap_or(0),
+                    self.bus.read_reg(0x59).unwrap_or(0),
+                    self.bus.read_reg(0x5a).unwrap_or(0),
+                    self.bus.read_reg(0x5b).unwrap_or(0),
+                ];
+
+                return Ok(AuthSummary {
+                    version,
+                    fpga_device: 3,
+                    pango_gen1: false,
+                    generation: FpgaGeneration::Umm1001mAsic,
+                    status: 0,
+                    digest,
+                    ciphertext_source: "asic-bypass".to_string(),
+                });
+            }
+        }
+
         let version = self.read_version()?;
         if !is_valid_version(version) {
             return Err(io::Error::new(
@@ -810,11 +907,12 @@ impl<B: CaneBus> CaneOlt<B> {
         }
 
         let pango_gen1 = is_pango_gen1_version(version);
-        self.generation = Some(if pango_gen1 {
+        let generation = if pango_gen1 {
             FpgaGeneration::PangoGen1
         } else {
             FpgaGeneration::CaneGen2
-        });
+        };
+        self.generation = Some(generation);
         let fpga_device = if pango_gen1 {
             self.bus.read_reg(REG_FPGA_DEVICE)?
         } else {
@@ -853,6 +951,7 @@ impl<B: CaneBus> CaneOlt<B> {
                 version,
                 fpga_device,
                 pango_gen1: true,
+                generation: FpgaGeneration::PangoGen1,
                 status,
                 digest,
                 ciphertext_source: ciphertext_source.to_string(),
@@ -898,6 +997,7 @@ impl<B: CaneBus> CaneOlt<B> {
             version,
             fpga_device,
             pango_gen1: false,
+            generation: FpgaGeneration::CaneGen2,
             status,
             digest,
             ciphertext_source: ciphertext_source.to_string(),
@@ -1003,10 +1103,11 @@ impl<B: CaneBus> CaneOlt<B> {
         Ok((status, cckrdy && clkrdy && offset_k && bernotify))
     }
 
-    /// Enables the Cane FPGA Ethernet/XGMAC bridge, OMCI Mode 0x13 framer, and
-    /// GPON MAC tables. Leaves laser TX in the requested state.
+    /// Enables the Cane FPGA / UMM1001M ASIC Ethernet/XGMAC bridge, OMCI Mode 0x13
+    /// framer, and GPON MAC tables. Leaves laser TX in the requested state.
     pub fn init_gpon_mac_and_omci(&mut self, tx_enabled: bool) -> io::Result<()> {
-        if self.is_pango_gen1()? {
+        let generation = self.detect_generation()?;
+        if generation == FpgaGeneration::PangoGen1 {
             // Pulse active-low `REG_SOFT_RESET` (0x10: 0 -> 1) AFTER `fttr0`
             // HSGMII link is up to flush any stale frames from Pango P2GL's
             // internal ETH0/PON/OMCI FIFOs while preserving bitstream, auth,
@@ -1045,6 +1146,8 @@ impl<B: CaneBus> CaneOlt<B> {
             return self.set_tx_enabled(tx_enabled);
         }
 
+        let is_asic = generation == FpgaGeneration::Umm1001mAsic;
+
         self.bus.write_reg(REG_XGMAC_CTRL, 0x0000_0107)?;
         self.bus.write_reg(REG_SOFT_RESET, 1)?;
 
@@ -1058,7 +1161,9 @@ impl<B: CaneBus> CaneOlt<B> {
         self.bus.write_reg(REG_OMCI_MODE, 0x13)?;
 
         // Configure GPON MAC core registers.
-        self.bus.write_reg(REG_GPON_DBA_UNLOCK, 1)?;
+        // On UMM1001M ASIC, 0x40024 bit0 is `test_dbru_en` (keep 0 for normal DBA);
+        // on Cane Gen2 FPGA it is the DBA write-unlock latch (1).
+        self.bus.write_reg(REG_GPON_DBA_UNLOCK, u32::from(!is_asic))?;
         self.bus.write_reg(0x0004_000c, 0xff)?;
         self.bus.write_reg(0x0004_0029, 0xc140)?;
         self.bus.write_reg(0x0004_0001, 0x30)?;
@@ -1069,15 +1174,37 @@ impl<B: CaneBus> CaneOlt<B> {
         self.bus.write_reg(REG_MODE, 6)?;
         self.bus.write_reg(REG_GPON_CTRL, 4)?;
 
-        // Zero-clear indirect GPON SRAM tables.
-        for addr in 0x0004_0400..=0x0004_040f {
-            self.bus.write_reg(addr, 0)?;
-        }
-        for addr in 0x0004_0800..=0x0004_080f {
-            self.bus.write_reg(addr, 0)?;
-        }
-        for addr in 0x0004_1000..=0x0004_101f {
-            self.bus.write_reg(addr, 0)?;
+        if is_asic {
+            // Exact stock `UMM1001M_regInit()` (libasicdrv.so) SRAM & table clears.
+            for addr in 0x0004_0400..=0x0004_047f {
+                self.bus.write_reg(addr, 0)?;
+            }
+            for addr in 0x0004_0800..=0x0004_08ff {
+                self.bus.write_reg(addr, 0)?;
+            }
+            for addr in 0x0004_1000..=0x0004_10ff {
+                self.bus.write_reg(addr, 0)?;
+            }
+            for addr in 0x0004_1800..=0x0004_18ff {
+                let _ = self.bus.read_reg(addr)?;
+            }
+            for addr in 0x0004_2000..=0x0004_23ff {
+                self.bus.write_reg(addr, 0)?;
+            }
+            for addr in 0x0004_3000..=0x0004_3ffe {
+                self.bus.write_reg(addr, 0)?;
+            }
+        } else {
+            // Zero-clear indirect GPON SRAM tables on Cane Gen2 FPGA.
+            for addr in 0x0004_0400..=0x0004_040f {
+                self.bus.write_reg(addr, 0)?;
+            }
+            for addr in 0x0004_0800..=0x0004_080f {
+                self.bus.write_reg(addr, 0)?;
+            }
+            for addr in 0x0004_1000..=0x0004_101f {
+                self.bus.write_reg(addr, 0)?;
+            }
         }
 
         // Enable Mode 0x1b OMCI framer active bit after indirect SRAM clear.
@@ -1091,6 +1218,8 @@ impl<B: CaneBus> CaneOlt<B> {
             0x0003_0080..=0x0003_0093,
             0x0003_00c0..=0x0003_00ca,
             0x0003_00d0..=0x0003_00da,
+            0x0003_1100..=0x0003_110f,
+            0x0003_2100..=0x0003_210f,
             0x0004_0042..=0x0004_0043,
             0x0004_0080..=0x0004_008d,
             0x0004_0300..=0x0004_033f,
@@ -1100,10 +1229,18 @@ impl<B: CaneBus> CaneOlt<B> {
             }
         }
 
-        // Sync frame/seed counter.
-        let seed = self.bus.read_reg(REG_SEED_SRC)?;
-        self.bus
-            .write_reg(REG_SEED_CTRL, if seed != 0 { seed } else { 1 })?;
+        if is_asic {
+            // W1C any pending GPON MAC interrupts (exact `UMM1001M_regInit` tail).
+            let pending = self.bus.read_reg(REG_GPON_INTR_STS)?;
+            if pending != 0 {
+                self.bus.write_reg(REG_GPON_INTR_CLR, pending)?;
+            }
+        } else {
+            // Sync frame/seed counter on Cane Gen2 FPGA.
+            let seed = self.bus.read_reg(REG_SEED_SRC)?;
+            self.bus
+                .write_reg(REG_SEED_CTRL, if seed != 0 { seed } else { 1 })?;
+        }
 
         self.set_led_online(false)?;
         self.set_tx_enabled(tx_enabled)
@@ -1163,37 +1300,45 @@ impl<B: CaneBus> CaneOlt<B> {
         let hw_slot = self.hw_slot(slot)?;
         let base = REG_SLOT_STATE_BASE + u32::from(hw_slot) * 4;
         let raw_status = self.bus.read_reg(base + 3)?;
-        let (online_o5, pango_fix_bw) = if pango_gen1 {
-            // Match stock `fpga_onu_state_polling`: when bits[31:30]==0 and any of
-            // bits[23:20] are latched (e.g. ONU dropped with status=0x00bf0000),
-            // clear bits[23:20] and transmit `Deactivate_ONU-ID` so the ONU exits
-            // its stale O5 state and immediately re-ranges.
-            if (raw_status >> 30) == 0 && (raw_status & 0x00f0_0000) != 0 {
-                let _ = self.bus.write_reg(base + 3, raw_status & 0xff0f_ffff);
-                let _ = self.pango_deactivate_hw_slot(hw_slot);
-                return Ok(SlotObservation {
-                    slot,
-                    online_o5: false,
-                    raw_status,
-                    vendor: [0; 4],
-                    serial: [0; 4],
-                    eqd: 0,
-                });
+        let (online_o5, pango_fix_bw) = match generation {
+            FpgaGeneration::PangoGen1 => {
+                // Match stock `fpga_onu_state_polling`: when bits[31:30]==0 and any of
+                // bits[23:20] are latched (e.g. ONU dropped with status=0x00bf0000),
+                // clear bits[23:20] and transmit `Deactivate_ONU-ID` so the ONU exits
+                // its stale O5 state and immediately re-ranges.
+                if (raw_status >> 30) == 0 && (raw_status & 0x00f0_0000) != 0 {
+                    let _ = self.bus.write_reg(base + 3, raw_status & 0xff0f_ffff);
+                    let _ = self.pango_deactivate_hw_slot(hw_slot);
+                    return Ok(SlotObservation {
+                        slot,
+                        online_o5: false,
+                        raw_status,
+                        vendor: [0; 4],
+                        serial: [0; 4],
+                        eqd: 0,
+                    });
+                }
+                // Stock `ONU_Status` (`0x40803 + 4*hw_slot`) + `ONU_DBA_FixBW`
+                // (`0x40401 + 2*hw_slot`): bits[31:30] != 0 (active), bits[21:18] != 0 (O5),
+                // and `PANGO_DBA_ACTIVE_BIT` (bit 18, `0x40000`) confirms OMCC is ready.
+                let status_o5 = (raw_status >> 30) != 0 && (raw_status & 0x003c_0000) != 0;
+                if !status_o5 && !check_stale_hold {
+                    (false, 0)
+                } else {
+                    let fix_bw_reg = REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2 + 1;
+                    let fix_bw = self.bus.read_reg(fix_bw_reg)?;
+                    let ready = status_o5 && (fix_bw & PANGO_DBA_ACTIVE_BIT) != 0;
+                    (ready, fix_bw)
+                }
             }
-            // Stock `ONU_Status` (`0x40803 + 4*hw_slot`) + `ONU_DBA_FixBW`
-            // (`0x40401 + 2*hw_slot`): bits[31:30] != 0 (active), bits[21:18] != 0 (O5),
-            // and `PANGO_DBA_ACTIVE_BIT` (bit 18, `0x40000`) confirms OMCC is ready.
-            let status_o5 = (raw_status >> 30) != 0 && (raw_status & 0x003c_0000) != 0;
-            if !status_o5 && !check_stale_hold {
-                (false, 0)
-            } else {
-                let fix_bw_reg = REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2 + 1;
-                let fix_bw = self.bus.read_reg(fix_bw_reg)?;
-                let ready = status_o5 && (fix_bw & PANGO_DBA_ACTIVE_BIT) != 0;
-                (ready, fix_bw)
+            FpgaGeneration::Umm1001mAsic => {
+                // Exact stock `libasicdrv.so` `drv_get_onu_us_state`:
+                // bits[31:30] != 0 (active) and bit 19 set => O5 online
+                // (bit 18 = O4, bit 17 = O3, bits[31:30] == 0 = O1).
+                let o5 = (raw_status >> 30) != 0 && (raw_status & (1 << 19)) != 0;
+                (o5, 0)
             }
-        } else {
-            ((raw_status & 0x3) == 3, 0)
+            FpgaGeneration::CaneGen2 => ((raw_status & 0x3) == 3, 0),
         };
         if !online_o5 {
             if pango_gen1 && (pango_fix_bw & PANGO_DBA_HOLD_BIT) != 0 {
@@ -1237,60 +1382,101 @@ impl<B: CaneBus> CaneOlt<B> {
         })
     }
 
-    /// Programs the Cane FPGA per-slot OMCC + business DBA bandwidth grants.
+    /// Exact stock `libasicdrv.so` `drv_set_onu_tcont_dba_profile` atomic guard
+    /// update for one UMM1001M ASIC `(hw_slot, tcont)` entry:
+    /// write guard `0x0001_4bf0` (`RA=1, RM=0x4bf0`) to `ONU_DBA_RA_RM`, write
+    /// `RF` to `ONU_DBA_RF`, then commit `(RA << 16) | RM` to `ONU_DBA_RA_RM`.
+    fn write_asic_tcont_dba(
+        &mut self,
+        hw_slot: u8,
+        tcont: u8,
+        rf: u16,
+        ra: u16,
+        rm: u16,
+    ) -> io::Result<()> {
+        let addr0 = REG_SLOT_DBA_BASE + (u32::from(hw_slot) << 5) + (u32::from(tcont) << 2);
+        self.bus.write_reg(addr0, 0x0001_4bf0)?;
+        self.bus.write_reg(addr0 + 1, u32::from(rf))?;
+        self.bus
+            .write_reg(addr0, (u32::from(ra) << 16) | u32::from(rm))
+    }
+
+    /// Programs the Cane FPGA / UMM1001M ASIC per-slot OMCC + business DBA grants.
     pub fn activate_slot_dba(&mut self, slot: u8) -> io::Result<()> {
+        let generation = self.detect_generation()?;
         let hw_slot = self.hw_slot(slot)?;
-        if self.is_pango_gen1()? {
-            // Pango P2GL hardware DBA grants bandwidth automatically on O5;
-            // software clears the per-ONU hold bit (bit 16) in `ONU_DBA_FixBW`.
-            let fix_bw_reg = REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2 + 1;
-            let cur = self.bus.read_reg(fix_bw_reg)?;
-            if (cur & PANGO_DBA_HOLD_BIT) != 0 {
-                self.bus.write_reg(fix_bw_reg, cur & !PANGO_DBA_HOLD_BIT)?;
+        match generation {
+            FpgaGeneration::PangoGen1 => {
+                // Pango P2GL hardware DBA grants bandwidth automatically on O5;
+                // software clears the per-ONU hold bit (bit 16) in `ONU_DBA_FixBW`.
+                let fix_bw_reg = REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2 + 1;
+                let cur = self.bus.read_reg(fix_bw_reg)?;
+                if (cur & PANGO_DBA_HOLD_BIT) != 0 {
+                    self.bus.write_reg(fix_bw_reg, cur & !PANGO_DBA_HOLD_BIT)?;
+                }
+                Ok(())
             }
-            return Ok(());
+            FpgaGeneration::Umm1001mAsic => {
+                self.write_asic_tcont_dba(hw_slot, 0, 0, 0x003c, 0x003c)?;
+                self.write_asic_tcont_dba(hw_slot, 1, 0, 0x0000, 0x4bf0)
+            }
+            FpgaGeneration::CaneGen2 => {
+                let base = REG_SLOT_DBA_BASE + (u32::from(hw_slot) << 5);
+                self.bus.write_reg(REG_GPON_DBA_UNLOCK, 0)?;
+                self.bus.write_reg(base, 0x003c_003c)?;
+                self.bus.write_reg(base + 1, 0)?;
+                self.bus.write_reg(base + 2, 0)?;
+                self.bus.write_reg(base + 4, 0x0000_4bf0)?;
+                self.bus.write_reg(base + 5, 0)?;
+                self.bus.write_reg(base + 6, 0)?;
+                self.bus.write_reg(REG_GPON_CTRL, 5)
+            }
         }
-        let base = REG_SLOT_DBA_BASE + (u32::from(hw_slot) << 5);
-        self.bus.write_reg(REG_GPON_DBA_UNLOCK, 0)?;
-        self.bus.write_reg(base, 0x003c_003c)?;
-        self.bus.write_reg(base + 1, 0)?;
-        self.bus.write_reg(base + 2, 0)?;
-        self.bus.write_reg(base + 4, 0x0000_4bf0)?;
-        self.bus.write_reg(base + 5, 0)?;
-        self.bus.write_reg(base + 6, 0)?;
-        self.bus.write_reg(REG_GPON_CTRL, 5)
     }
 
     /// Revokes per-slot business DBA grants (retaining or clearing management).
     pub fn revoke_slot_business_dba(&mut self, slot: u8) -> io::Result<()> {
+        let generation = self.detect_generation()?;
         let hw_slot = self.hw_slot(slot)?;
-        if self.is_pango_gen1()? {
-            // On Pango P2GL, `ONU_DBA_FixBW` bit 16 (`PANGO_DBA_HOLD_BIT`) freezes
-            // ALL DBA grants including OMCC, causing the ONU to drop out of O5.
-            // Business traffic is already gated by the per-slot VLAN netdev admin
-            // state (`fttr{slot+1}` DOWN), so leave hardware DBA active here.
-            return Ok(());
+        match generation {
+            FpgaGeneration::PangoGen1 => {
+                // On Pango P2GL, `ONU_DBA_FixBW` bit 16 (`PANGO_DBA_HOLD_BIT`) freezes
+                // ALL DBA grants including OMCC, causing the ONU to drop out of O5.
+                // Business traffic is already gated by the per-slot VLAN netdev admin
+                // state (`fttr{slot+1}` DOWN), so leave hardware DBA active here.
+                Ok(())
+            }
+            FpgaGeneration::Umm1001mAsic => self.write_asic_tcont_dba(hw_slot, 1, 0, 0, 0),
+            FpgaGeneration::CaneGen2 => {
+                let base = REG_SLOT_DBA_BASE + (u32::from(hw_slot) << 5);
+                self.bus.write_reg(REG_GPON_DBA_UNLOCK, 0)?;
+                self.bus.write_reg(base + 4, 0)?;
+                self.bus.write_reg(base + 5, 0)?;
+                self.bus.write_reg(base + 6, 0)?;
+                self.bus.write_reg(REG_GPON_CTRL, 5)
+            }
         }
-        let base = REG_SLOT_DBA_BASE + (u32::from(hw_slot) << 5);
-        self.bus.write_reg(REG_GPON_DBA_UNLOCK, 0)?;
-        self.bus.write_reg(base + 4, 0)?;
-        self.bus.write_reg(base + 5, 0)?;
-        self.bus.write_reg(base + 6, 0)?;
-        self.bus.write_reg(REG_GPON_CTRL, 5)
     }
 
     /// Clears all DBA grant entries for a retired/offline slot.
     pub fn deactivate_slot_dba(&mut self, slot: u8) -> io::Result<()> {
+        let generation = self.detect_generation()?;
         let hw_slot = self.hw_slot(slot)?;
-        if self.is_pango_gen1()? {
-            return self.pango_deactivate_hw_slot(hw_slot);
+        match generation {
+            FpgaGeneration::PangoGen1 => self.pango_deactivate_hw_slot(hw_slot),
+            FpgaGeneration::Umm1001mAsic => {
+                self.write_asic_tcont_dba(hw_slot, 0, 0, 0, 0)?;
+                self.write_asic_tcont_dba(hw_slot, 1, 0, 0, 0)
+            }
+            FpgaGeneration::CaneGen2 => {
+                let base = REG_SLOT_DBA_BASE + (u32::from(hw_slot) << 5);
+                self.bus.write_reg(REG_GPON_DBA_UNLOCK, 0)?;
+                for off in [0u32, 1, 2, 4, 5, 6] {
+                    self.bus.write_reg(base + off, 0)?;
+                }
+                self.bus.write_reg(REG_GPON_CTRL, 5)
+            }
         }
-        let base = REG_SLOT_DBA_BASE + (u32::from(hw_slot) << 5);
-        self.bus.write_reg(REG_GPON_DBA_UNLOCK, 0)?;
-        for off in [0u32, 1, 2, 4, 5, 6] {
-            self.bus.write_reg(base + off, 0)?;
-        }
-        self.bus.write_reg(REG_GPON_CTRL, 5)
     }
 
     /// Transmits a 12-byte downstream PLOAM message (FPGA appends CRC-8).
@@ -1692,6 +1878,85 @@ pub(crate) mod tests {
         assert_eq!(
             pango.bus().reads,
             vec![0x408ff, 0x4047f, 0x408fc, 0x408fd, 0x408fe]
+        );
+    }
+
+    #[test]
+    fn umm1001m_asic_detects_initializes_decodes_o5_and_programs_atomic_dba() {
+        let mut bus = MockCaneBus::default();
+        bus.regs.insert(REG_ASIC_CHIP_ID, 0x0000_9690);
+        bus.regs.insert(0x00c0_8008, 1 << 6);
+        bus.regs
+            .insert(0x00c0_c5c0, (1 << 25) | (1 << 24) | (1 << 23) | (1 << 22));
+        bus.regs.insert(REG_GPON_INTR_STS, 0x0000_0025);
+        let mut olt = CaneOlt::new(bus);
+
+        assert_eq!(
+            olt.detect_generation().unwrap(),
+            FpgaGeneration::Umm1001mAsic
+        );
+
+        let auth = olt.authenticate_and_pre_reset().unwrap();
+        assert_eq!(auth.generation, FpgaGeneration::Umm1001mAsic);
+        assert_eq!(auth.version, ASIC_CHIP_ID_UMM1001M);
+        assert_eq!(auth.fpga_device, 3);
+        assert_eq!(auth.status, 0);
+        assert_eq!(auth.ciphertext_source, "asic-bypass");
+        // Hard reset pulse on GPIO 138 (1ms low, 500ms settle) + IO MUX + soft reset.
+        assert_eq!(olt.bus().resets, vec![(1, 500)]);
+        assert_eq!(olt.read_reg(0x00c0_0018).unwrap(), 0x0000_4e15);
+        assert_eq!(olt.read_reg(REG_ASIC_CHIP_ID).unwrap(), 0xa000_0000);
+        assert_eq!(olt.read_reg(REG_MODE).unwrap(), 6);
+        // Never touches FPGA ciphertext auth regs 0x50..0x57 on ASIC.
+        assert!(!olt.bus().writes.iter().any(|&(a, _)| (0x50..=0x57).contains(&a)));
+
+        assert!(olt.init_wtg_serdes().unwrap());
+        let (_sts, locked) = olt.init_olt_pon_serdes().unwrap();
+        assert!(locked);
+
+        olt.init_gpon_mac_and_omci(false).unwrap();
+        assert_eq!(olt.read_reg(REG_GPON_DBA_UNLOCK).unwrap(), 0);
+        assert_eq!(olt.read_reg(REG_OMCI_MODE).unwrap(), 0x1b);
+        assert_eq!(olt.read_reg(REG_GPON_INTR_CLR).unwrap(), 0x0000_0025);
+        assert_eq!(olt.read_reg(REG_LED_CTRL).unwrap(), LED_IDLE);
+        assert!(!olt.is_tx_enabled().unwrap());
+
+        // UMM1001M O5 decode: bits[31:30]!=0 && bit19 set (O4=bit18, O3=bit17, O1=bits[31:30]==0).
+        // Slot 2 -> hw_slot 2 -> 0x40808..0x4080b.
+        olt.bus_mut().regs.insert(0x40808, 0xdead_beef);
+        olt.bus_mut().regs.insert(0x40809, 0x4857_5443); // "HWTC"
+        olt.bus_mut().regs.insert(0x4080a, 0x0000_0777);
+        for non_o5 in [0x0008_0000u32, 0x4004_0000, 0x4002_0000, 0x0000_0003] {
+            olt.bus_mut().regs.insert(0x4080b, non_o5);
+            assert!(!olt.poll_slot(2).unwrap().online_o5);
+        }
+        olt.bus_mut().regs.insert(0x4080b, 0x4008_0000); // active + bit19 (O5)
+        let obs = olt.poll_slot(2).unwrap();
+        assert!(obs.online_o5);
+        assert_eq!(&obs.vendor, b"HWTC");
+        assert_eq!(obs.serial, [0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(obs.eqd, 0x0777);
+
+        // Atomic guard DBA write for slot 2 (base = 0x41040, TCONT0=+0/+1, TCONT1=+4/+5).
+        olt.bus_mut().writes.clear();
+        olt.activate_slot_dba(2).unwrap();
+        assert_eq!(
+            olt.bus().writes,
+            vec![
+                (0x41040, 0x0001_4bf0),
+                (0x41041, 0),
+                (0x41040, 0x003c_003c),
+                (0x41044, 0x0001_4bf0),
+                (0x41045, 0),
+                (0x41044, 0x0000_4bf0),
+            ]
+        );
+
+        olt.bus_mut().writes.clear();
+        olt.revoke_slot_business_dba(2).unwrap();
+        assert_eq!(
+            olt.bus().writes,
+            vec![(0x41044, 0x0001_4bf0), (0x41045, 0), (0x41044, 0)]
         );
     }
 }

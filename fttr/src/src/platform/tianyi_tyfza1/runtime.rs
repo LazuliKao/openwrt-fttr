@@ -1,7 +1,7 @@
 //! Tianyi TYFZA1 hardware owner, Cane 2.5G FPGA lifecycle, and 16-slot OLT poller.
 use super::{
     diagnostics,
-    fpga::{is_valid_version, CaneDevice, CaneOlt, MAX_SLOTS, STATUS_DONE},
+    fpga::{is_valid_version, CaneDevice, CaneOlt, MAX_SLOTS, STATUS_ASIC, STATUS_DONE},
     omci::{OmciHub, OmciQueues},
     optical, vport, RESOURCES,
 };
@@ -285,6 +285,13 @@ pub(super) fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Resul
 /// already loaded with a valid Cane version.
 fn ensure_bitstream_loaded(dev: &mut CaneDevice) -> io::Result<()> {
     let st = dev.status()?;
+    if (st.flags & STATUS_ASIC) != 0 {
+        println!(
+            "[+] UMM1001M FTTR OLT ASIC detected (id=0x{:08x}); skipping SPI FPGA bitstream upload.",
+            st.fpga_version
+        );
+        return Ok(());
+    }
     if (st.flags & STATUS_DONE) != 0 && is_valid_version(st.fpga_version) {
         println!(
             "[+] Cane FPGA already loaded (version 0x{:08x}); skipping SPI bitstream upload.",
@@ -481,7 +488,7 @@ const SOC_P6_FPGA_MODE_SYSFS: &str = "/sys/devices/platform/soc/4f550d000.phy/p6
 fn configure_soc_p6_serdes_mode(generation: super::fpga::FpgaGeneration) -> bool {
     let mode = match generation {
         super::fpga::FpgaGeneration::PangoGen1 => "pango",
-        super::fpga::FpgaGeneration::CaneGen2 => "cane",
+        super::fpga::FpgaGeneration::CaneGen2 | super::fpga::FpgaGeneration::Umm1001mAsic => "cane",
     };
     if Path::new(SOC_P6_FPGA_MODE_SYSFS).exists() {
         let already_set = fs::read_to_string(SOC_P6_FPGA_MODE_SYSFS)
@@ -537,36 +544,42 @@ fn initialize_hardware(
         None => (None, "default".to_string()),
     };
     let auth = olt.authenticate_and_pre_reset_with_key(key_words, &key_src)?;
-    let generation = if auth.pango_gen1 {
-        super::fpga::FpgaGeneration::PangoGen1
-    } else {
-        super::fpga::FpgaGeneration::CaneGen2
-    };
+    let generation = auth.generation;
     super::fpga::set_active_generation(generation);
     if let Ok(mut engine) = pon_engine.lock() {
         engine.resources = super::active_resources();
     }
-    let fpga_label = if auth.pango_gen1 {
-        match auth.fpga_device {
-            0 => "XILINX A7",
-            1 => "PANGO P2GL",
-            _ => "Gen1 FPGA",
+    match generation {
+        super::fpga::FpgaGeneration::Umm1001mAsic => {
+            println!(
+                "[+] UMM1001M FTTR OLT ASIC initialized (id=0x{:08x}, chip_id={:08x?}).",
+                auth.version, auth.digest
+            );
         }
-    } else {
-        "Cane Gen2"
-    };
-    println!(
-        "[+] {fpga_label} FPGA authenticated (ver=0x{:08x}, key={}, auth_alarm={}, chip_id={:08x?}).",
-        auth.version,
-        auth.ciphertext_source,
-        auth.status & 1,
-        auth.digest
-    );
-    if (auth.status & 1) != 0 {
-        eprintln!(
-            "[!] FPGA auth_alarm=1 (CipherAuth:FAIL) on 0x{:08x}; this board requires its per-device HW_OLTFPGA_CIPHERTEXT (from stock ubi_Config/config_hs.xml) in factory@0x4c00, /etc/fttr/fpga_ciphertext, or UCI fttr.optical.fpga_ciphertext.",
-            auth.version
-        );
+        super::fpga::FpgaGeneration::PangoGen1 | super::fpga::FpgaGeneration::CaneGen2 => {
+            let fpga_label = if auth.pango_gen1 {
+                match auth.fpga_device {
+                    0 => "XILINX A7",
+                    1 => "PANGO P2GL",
+                    _ => "Gen1 FPGA",
+                }
+            } else {
+                "Cane Gen2"
+            };
+            println!(
+                "[+] {fpga_label} FPGA authenticated (ver=0x{:08x}, key={}, auth_alarm={}, chip_id={:08x?}).",
+                auth.version,
+                auth.ciphertext_source,
+                auth.status & 1,
+                auth.digest
+            );
+            if (auth.status & 1) != 0 {
+                eprintln!(
+                    "[!] FPGA auth_alarm=1 (CipherAuth:FAIL) on 0x{:08x}; this board requires its per-device HW_OLTFPGA_CIPHERTEXT (from stock ubi_Config/config_hs.xml) in factory@0x4c00, /etc/fttr/fpga_ciphertext, or UCI fttr.optical.fpga_ciphertext.",
+                    auth.version
+                );
+            }
+        }
     }
 
     // Synchronize the SoC Port 6 SerDes mode with the loaded FPGA generation.
@@ -1154,7 +1167,9 @@ fn data_path(
     let res = resources.onu(id).ok();
     let vlan_id = match super::fpga::active_generation() {
         super::fpga::FpgaGeneration::PangoGen1 => Some(vport::pango_vid(id)),
-        super::fpga::FpgaGeneration::CaneGen2 => Some(vport::INNER_CTAG_VID),
+        super::fpga::FpgaGeneration::CaneGen2 | super::fpga::FpgaGeneration::Umm1001mAsic => {
+            Some(vport::INNER_CTAG_VID)
+        }
     };
     let port = sample
         .and_then(|s| s.ports.get(&id))
@@ -1280,6 +1295,9 @@ pub(crate) fn status_snapshot(
                 }
                 super::fpga::FpgaGeneration::CaneGen2 => {
                     "Cane 2.5G FPGA hardware auto-ranging EqD".into()
+                }
+                super::fpga::FpgaGeneration::Umm1001mAsic => {
+                    "UMM1001M 2.5G ASIC hardware auto-ranging EqD".into()
                 }
             },
             has_pon_mac_fec: false,
