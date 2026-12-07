@@ -19,6 +19,7 @@ pub enum ValueKind {
     String,
     Boolean,
     UnsignedInt,
+    Int,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadbackRule {
@@ -108,6 +109,8 @@ impl WanContract {
     }
 }
 
+/// Parameter names below are part of the contract: firmwares mix TR-098 and
+/// TR-181 naming for the radio and advertisement switches.
 #[derive(Clone, Copy, Debug)]
 pub struct WlanContract {
     pub radio_slots: Option<[[u32; 4]; 2]>,
@@ -115,7 +118,21 @@ pub struct WlanContract {
     pub wpa_wpa2_beacon: &'static str,
     pub nat_writable_exception: bool,
     pub passphrase_fallback: bool,
+    /// Radio on/off parameter, written as boolean 1 when the SSID is enabled.
+    pub radio_enabled: &'static str,
+    /// SSID advertisement switch, written only when the intent sets broadcast.
+    pub advertisement: &'static str,
 }
+/// TR-098 names used by every contract verified before per-model names existed.
+pub const TR098_WLAN: WlanContract = WlanContract {
+    radio_slots: None,
+    wpa2_beacon: "11i",
+    wpa_wpa2_beacon: "WPAand11i",
+    nat_writable_exception: false,
+    passphrase_fallback: false,
+    radio_enabled: "RadioEnabled",
+    advertisement: "BeaconAdvertisementEnabled",
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Contract {
@@ -172,6 +189,10 @@ pub const fn parent(name: &'static str) -> Field {
 
 pub const fn unsigned(mut field: Field) -> Field {
     field.kind = ValueKind::UnsignedInt;
+    field
+}
+pub const fn signed(mut field: Field) -> Field {
+    field.kind = ValueKind::Int;
     field
 }
 pub const fn boolean(mut field: Field) -> Field {

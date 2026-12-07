@@ -9,6 +9,7 @@ use std::{
 };
 
 pub(in crate::controller) fn start(platform: PlatformContext, id: u8, token: Arc<AtomicBool>) {
+    super::optical::start();
     crate::runtime::spawn_service("ONU telemetry", async move {
         let mut collector = Collector::new(platform, id, token.clone());
         let mut next = Instant::now();

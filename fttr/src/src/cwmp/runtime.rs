@@ -317,6 +317,7 @@ impl Discovery {
                         "string" => ScalarType::String,
                         "boolean" => ScalarType::Boolean,
                         "unsignedInt" => ScalarType::UnsignedInt,
+                        "int" => ScalarType::Int,
                         _ => {
                             self.invalidate(
                                 "unsupported or missing CWMP type in capability evidence",
