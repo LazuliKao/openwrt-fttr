@@ -24,7 +24,6 @@ pub fn available() -> Vec<AdapterCapability> {
             "realtek",
             "Realtek TYFCA1",
         ),
-        (cfg!(feature = "device-umzq"), "umzq", "UMZQ UNP720Z"),
     ] {
         if enabled {
             entries.push(AdapterCapability { id, name });

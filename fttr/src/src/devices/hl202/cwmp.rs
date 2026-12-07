@@ -26,8 +26,6 @@ pub const CONTRACT: Contract = Contract {
         wpa_wpa2_beacon: "WPA/WPA2",
         nat_writable_exception: true,
         passphrase_fallback: true,
-        radio_enabled: "RadioEnabled",
-        advertisement: "BeaconAdvertisementEnabled",
     },
     ..cu::BASE
 };

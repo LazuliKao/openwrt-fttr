@@ -16,7 +16,6 @@ use std::{
 
 pub(super) mod fec;
 mod inventory;
-mod optical;
 mod poll;
 #[cfg(feature = "platform-fiberhome-an4475-g2")]
 mod segmented;
@@ -223,7 +222,7 @@ impl Collector {
             self.fec = fec::Poll::default();
             self.fec_generation = fec_generation;
         }
-        let mut snapshot = match self.platform.transport(self.id) {
+        let snapshot = match self.platform.transport(self.id) {
             Ok(transport) => {
                 let mut session = OmciSession::new(transport);
                 if let Some(deadline) = deadline {
@@ -289,7 +288,6 @@ impl Collector {
         if matches!(self.ani, Some(Err(_))) {
             self.ani = None;
         }
-        apply_cwmp_optical(&mut snapshot, self.id);
         let responsive =
             snapshot.uptime.is_some() || snapshot.rx.is_some() || snapshot.tx.is_some();
         if let Ok(mut cache) = cache().lock() {
@@ -355,35 +353,6 @@ impl Drop for Collector {
             {
                 cache.remove(&self.id);
             }
-        }
-    }
-}
-
-/// Some firmware returns an all-zero ANI-G over OMCI while the CWMP data model
-/// exposes real transceiver values. Only models declaring a CWMP source have a
-/// sample here, so this is a no-op for every other ONU.
-fn apply_cwmp_optical(snapshot: &mut Snapshot, id: u8) {
-    let missing = |value: Option<f64>| value.is_none_or(|v| v.abs() < 0.005);
-    if !missing(snapshot.rx) && !missing(snapshot.tx) {
-        return;
-    }
-    let Some(serial) = super::service::onu_serial(id) else {
-        return;
-    };
-    let Some(sample) = optical::sample(&serial) else {
-        return;
-    };
-    let source = "CWMP GET X_CMCC_GponInterfaceConfig";
-    let raw = format!("RXPower={};TXPower={}", sample.raw_rx, sample.raw_tx);
-    for (field, dbm, current) in [
-        ("optical_rx_power_dbm", sample.rx, &mut snapshot.rx),
-        ("optical_tx_power_dbm", sample.tx, &mut snapshot.tx),
-    ] {
-        if missing(*current) {
-            *current = Some(dbm);
-            let mut evidence = MeasurementEvidence::observed(source, "dBm", raw.clone());
-            evidence.age_seconds = Some(sample.age_seconds());
-            snapshot.measurements.insert(field.into(), evidence);
         }
     }
 }

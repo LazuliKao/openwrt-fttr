@@ -19,23 +19,6 @@ pub fn configure(
     configure_with_options(platform, id, cancellation, None, None)
 }
 
-/// Bridge profile for an ONU that ships ME 340 unlocked and unbound. Same
-/// bridge as the generic profile; only the accepted ME 340 start state differs.
-pub(crate) fn configure_with_unlocked_management(
-    platform: PlatformContext,
-    id: u8,
-    cancellation: Option<Arc<AtomicBool>>,
-) -> io::Result<()> {
-    configure_profile(
-        platform,
-        id,
-        cancellation,
-        None,
-        None,
-        crate::controller::management::StartState::UnlockedUnbound,
-    )
-}
-
 /// Explicit platform policy supplied by an opt-in adapter, under the same lock
 /// and reversible lease as discovery and provisioning. Tuple is (management, business).
 pub(crate) fn configure_with_grant_floors(
@@ -62,24 +45,6 @@ fn configure_with_options(
     cancellation: Option<Arc<AtomicBool>>,
     floors: Option<(u16, u16)>,
     configure_evto: Option<fn(&mut OmciSession, u16) -> io::Result<()>>,
-) -> io::Result<()> {
-    configure_profile(
-        platform,
-        id,
-        cancellation,
-        floors,
-        configure_evto,
-        crate::controller::management::StartState::Locked,
-    )
-}
-
-fn configure_profile(
-    platform: PlatformContext,
-    id: u8,
-    cancellation: Option<Arc<AtomicBool>>,
-    floors: Option<(u16, u16)>,
-    configure_evto: Option<fn(&mut OmciSession, u16) -> io::Result<()>>,
-    management_start: crate::controller::management::StartState,
 ) -> io::Result<()> {
     let resources = platform.resources().onu(id)?;
     let _lock = lock_onu(id)?;
@@ -304,12 +269,7 @@ fn configure_profile(
             println!("GENERIC_EVTO_TABLE_SKIPPED instance={evto_inst:04x}: {error}");
         }
         if is_veip {
-            crate::controller::management::bootstrap_with_start(
-                &mut session,
-                id,
-                endpoint,
-                management_start,
-            );
+            crate::controller::management::bootstrap(&mut session, id, endpoint);
         }
     }
 

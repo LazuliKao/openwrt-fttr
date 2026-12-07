@@ -201,18 +201,9 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
                 op.device.cwmp_id = d.cwmp_id.clone();
                 match (wan::load(&d.cwmp_id), wifi::load(&d.cwmp_id)) {
                     (Ok(owned), Ok(registry)) => {
-                        let cleanup = op.full_sync;
-                        op.wan = wan::Reconciler::new(
-                            &op.device,
-                            owned.unwrap_or_default(),
-                            wan_full_sync(
-                                cleanup,
-                                op.device
-                                    .resolved_contract
-                                    .as_deref()
-                                    .and_then(|id| crate::cwmp::registry::lookup(id).ok()),
-                            ),
-                        );
+                        let cleanup = op.wan.full_sync();
+                        op.wan =
+                            wan::Reconciler::new(&op.device, owned.unwrap_or_default(), cleanup);
                         op.wifi = wifi::Reconciler::new(&op.device, registry, cleanup);
                     }
                     _ => {
@@ -599,16 +590,6 @@ fn identity(d: &Device, observed: &Value) -> crate::cwmp::identity::Identity {
     }
 }
 
-/// WAN inventory, pruning and lifecycle RPCs are verified only for contracts
-/// that declare WAN support. A Wi-Fi-only contract must leave every WAN
-/// connection on the ONU untouched, whatever the synchronization scope is.
-/// `None` (no resolved contract yet) keeps the requested scope.
-fn wan_full_sync(full_sync: bool, contract: Option<&crate::cwmp::contract::Contract>) -> bool {
-    full_sync
-        && contract
-            .is_none_or(|c| c.capability_groups.wan == crate::cwmp::contract::Support::Supported)
-}
-
 /// False retains the original tick's early-continue boundary (no ownership publication).
 fn reconcile(
     op: &mut Operation,
@@ -648,7 +629,7 @@ fn reconcile(
                 prepared.wan = wan::Reconciler::new(
                     &prepared.device,
                     op.wan.owned.clone(),
-                    wan_full_sync(op.wan.full_sync(), Some(op.device.contract())),
+                    op.wan.full_sync(),
                 );
                 prepared.wifi = wifi::Reconciler::new(
                     &prepared.device,
@@ -776,56 +757,6 @@ mod reload_boundary_tests {
         assert_eq!(op.results["previous"]["state"], "unknown");
         assert_eq!(op.results["wifi"]["state"], "blocked");
         assert!(op.task.is_none());
-    }
-
-    #[test]
-    fn only_wan_capable_contracts_may_prune_wan_connections() {
-        use crate::cwmp::contract::Support;
-        // No resolved contract yet: the requested scope is kept, as before.
-        assert!(wan_full_sync(true, None));
-        assert!(!wan_full_sync(false, None));
-        for contract in crate::cwmp::registry::available() {
-            let expected = contract.capability_groups.wan == Support::Supported;
-            assert_eq!(
-                wan_full_sync(true, Some(contract)),
-                expected,
-                "{}",
-                contract.id
-            );
-            assert!(!wan_full_sync(false, Some(contract)), "{}", contract.id);
-            // Every contract allowed to write at all declares its WAN position.
-            if contract.writes_verified {
-                assert_ne!(contract.capability_groups.wan, Support::Unsupported);
-            }
-        }
-        #[cfg(feature = "device-umzq")]
-        {
-            let wifi_only = crate::devices::umzq::unp720z::cwmp::CONTRACT;
-            assert!(wifi_only.writes_verified);
-            assert!(!wan_full_sync(true, Some(&wifi_only)));
-            // A WAN-capable contract keeps full-device synchronization.
-            assert!(crate::cwmp::registry::available()
-                .iter()
-                .any(|c| c.writes_verified && wan_full_sync(true, Some(c))));
-        }
-    }
-
-    #[test]
-    fn wifi_only_reconciler_never_inventories_or_deletes_wan() {
-        // The scope the scheduler hands to a Wi-Fi-only contract: no WAN item
-        // is desired and pruning is withheld, so the WAN phase completes
-        // without queueing a single RPC.
-        let mut device = super::super::tests::operation(OperationPhase::Waiting, false).device;
-        device.resolved_contract = Some("unp720z-cm".into());
-        let mut wan = wan::Reconciler::new(&device, Default::default(), false);
-        assert!(wan.tick(&mut device, true, false, true));
-        let (stage, task, initialized, discovery, actions, final_started) = wan.progress();
-        assert_eq!(stage, crate::provisioning::model::WanPhase::Done);
-        assert!(task.is_none() && !initialized);
-        assert_eq!((discovery, actions), (0, 0));
-        assert!(!final_started);
-        assert!(wan.owned.is_empty());
-        assert!(wan.results.is_empty());
     }
 
     #[test]

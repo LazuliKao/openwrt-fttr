@@ -553,7 +553,7 @@ impl Reconciler {
                         self.fail(ItemOutcome::Failed, "missing WLAN Enable readback");
                         return true;
                     };
-                    if crate::cwmp::codec::boolean(value) == Some(false) {
+                    if matches!(value, "0" | "false") {
                         let n = self.current.unwrap();
                         self.results.insert(n.to_string(),json!({"state":"disabled","instance":n,"task_id":task,"reason":"Enable=0 verified"}));
                         self.registry.pending = None;

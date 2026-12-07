@@ -514,14 +514,10 @@ fn queue_read(op: &mut Operation, stage: OperationPhase) {
 }
 pub(super) fn equivalent(p: &Parameter, observed: &str) -> bool {
     if p.kind == ParameterKind::Boolean {
-        return match (
-            crate::cwmp::codec::boolean(&p.value),
-            crate::cwmp::codec::boolean(observed),
-        ) {
-            (Some(wanted), Some(actual)) => wanted == actual,
-            // Lexical forms outside xsd:boolean keep the exact comparison.
-            _ => p.value == observed,
-        };
+        return matches!(
+            (p.value.as_str(), observed),
+            ("1", "true" | "1") | ("0", "false" | "0")
+        );
     }
     for contract in crate::cwmp::registry::available() {
         for field in [

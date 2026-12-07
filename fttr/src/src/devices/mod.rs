@@ -28,12 +28,10 @@ pub(crate) mod scty;
 pub(crate) mod star;
 #[cfg(feature = "device-zte")]
 pub(crate) mod zte;
-#[cfg(feature = "device-umzq")]
-pub(crate) mod umzq;
 
 /// Optional device identity rules, independent of the shared OMCI bridge implementation.
 pub(crate) fn matches_cwmp_identity(optical_sn: &str, product_class: &str, serial: &str) -> bool {
-    for family in ["hl202", "hwtc", "star", "zte", "umzq"] {
+    for family in ["hl202", "hwtc", "star", "zte"] {
         if matches_cwmp_adapter(family, optical_sn, product_class, serial) {
             return true;
         }
@@ -78,8 +76,6 @@ pub fn matches_cwmp_adapter(
         "star" => star::matches_cwmp(optical_sn, product_class, serial),
         #[cfg(feature = "device-zte")]
         "zte" => zte::matches_cwmp(optical_sn, product_class, serial),
-        #[cfg(feature = "device-umzq")]
-        "umzq" => umzq::matches_cwmp(product_class),
         "generic" => {
             if cwmp::vendor::ct::matches_identity(optical_sn, product_class, serial) {
                 return true;
@@ -92,20 +88,6 @@ pub fn matches_cwmp_adapter(
         }
         _ => false,
     }
-}
-
-/// Read-only CWMP optical telemetry source declared by a model module.
-/// No other adapter or device is affected by this lookup.
-pub(crate) fn cwmp_optical_source(
-    provisioning_adapter: &str,
-) -> Option<(&'static str, &'static str)> {
-    #[cfg(feature = "device-umzq")]
-    if let Some(source) = umzq::optical_source(provisioning_adapter) {
-        return Some(source);
-    }
-    #[cfg(not(feature = "device-umzq"))]
-    let _ = provisioning_adapter;
-    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,8 +106,6 @@ pub enum Adapter {
     Fiberhome,
     #[cfg(feature = "device-realtek")]
     Realtek,
-    #[cfg(feature = "device-umzq")]
-    Umzq,
     GenericBridge,
     Unavailable,
 }
@@ -291,11 +271,6 @@ impl Adapter {
                 business: true,
                 shell_commands: false,
             },
-            #[cfg(feature = "device-umzq")]
-            Self::Umzq => Capabilities {
-                business: true,
-                shell_commands: false,
-            },
             _ => Capabilities {
                 business: false,
                 shell_commands: false,
@@ -319,8 +294,6 @@ impl Adapter {
             Self::Fiberhome => BusinessPhase::Configuring,
             #[cfg(feature = "device-realtek")]
             Self::Realtek => BusinessPhase::Configuring,
-            #[cfg(feature = "device-umzq")]
-            Self::Umzq => BusinessPhase::Configuring,
             Self::Unavailable => BusinessPhase::Unsupported,
         }
     }
@@ -343,8 +316,6 @@ impl Adapter {
             Self::Fiberhome => BusinessPhase::Verifying,
             #[cfg(feature = "device-realtek")]
             Self::Realtek => BusinessPhase::Verifying,
-            #[cfg(feature = "device-umzq")]
-            Self::Umzq => BusinessPhase::Verifying,
             Self::Unavailable => BusinessPhase::Verifying,
         }
     }
@@ -376,8 +347,6 @@ impl Adapter {
             Self::Fiberhome => fiberhome::configure(platform, id, Some(token)),
             #[cfg(feature = "device-realtek")]
             Self::Realtek => realtek::configure(platform, id, Some(token)),
-            #[cfg(feature = "device-umzq")]
-            Self::Umzq => umzq::configure(platform, id, Some(token)),
             Self::GenericBridge => generic::service::configure(platform, id, Some(token)),
             _ => {
                 let _ = (id, token);
@@ -449,10 +418,6 @@ pub fn select_with_serial(
     if realtek::matches(vendor, equipment) {
         return Adapter::Realtek;
     }
-    #[cfg(feature = "device-umzq")]
-    if umzq::matches(vendor, equipment) {
-        return Adapter::Umzq;
-    }
     if serial.is_some_and(crate::provisioning::allows_generic_bridge)
         || std::env::var("FTTR_ALLOW_UNSUPPORTED_AS_BRIDGE")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -489,8 +454,6 @@ pub(crate) fn select_explicit(
         "fiberhome" => Adapter::Fiberhome,
         #[cfg(feature = "device-realtek")]
         "realtek" => Adapter::Realtek,
-        #[cfg(feature = "device-umzq")]
-        "umzq" => Adapter::Umzq,
         _ => {
             let _ = (equipment, serial);
             Adapter::Unavailable
@@ -894,54 +857,6 @@ mod tests {
             "CLASS",
             "SERIAL"
         ));
-    }
-
-    #[cfg(feature = "device-umzq")]
-    #[test]
-    fn unp720z_is_scoped_to_its_model_rule_and_leaves_other_adapters_untouched() {
-        let sn = "UMZQ00000001";
-        assert!(matches_cwmp_identity(sn, "UNP720Z", sn));
-        assert!(matches_cwmp_adapter("umzq", sn, "UNP720Z", sn));
-        // The model is generic across units: serials are not part of the rule.
-        assert!(matches_cwmp_identity(sn, "UNP720Z", "UMZQ00000002"));
-        assert!(matches_cwmp_identity("OTHER-SN", "UNP720Z", "ANOTHER-SN"));
-        assert!(matches_cwmp_adapter("umzq", sn, "UNP720Z", "anything"));
-        // A different model is not this device.
-        assert!(!matches_cwmp_identity(sn, "OTHER-DEVICE", sn));
-        assert!(!matches_cwmp_adapter("umzq", sn, "OTHER-DEVICE", sn));
-        // The generic bridge and the other families keep their original rules.
-        assert!(!matches_cwmp_adapter("generic", sn, "UNP720Z", sn));
-        assert!(!matches_cwmp_adapter("hl202", sn, "UNP720Z", sn));
-        assert!(!matches_cwmp_adapter("zte", sn, "UNP720Z", sn));
-        // OMCI selection: explicit adapter, or automatic by vendor code and model.
-        let identity = crate::model::OnuIdentity {
-            equipment_id: Some("UNP720Z".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            select_explicit("umzq", "UMZQ", &identity, Some(sn)),
-            Adapter::Umzq
-        );
-        assert_eq!(select("UMZQ", &identity), Adapter::Umzq);
-        assert_eq!(select("H3CT", &identity), Adapter::Unavailable);
-        assert_eq!(
-            select("UMZQ", &crate::model::OnuIdentity::default()),
-            Adapter::Unavailable
-        );
-        let adapter = select("UMZQ", &identity);
-        assert!(adapter.capabilities().business);
-        assert!(!adapter.capabilities().shell_commands);
-        assert_eq!(adapter.verification_status(), BusinessPhase::Verifying);
-    }
-
-    #[test]
-    fn cwmp_optical_source_is_only_declared_by_the_model_contract() {
-        let (rx, tx) = cwmp_optical_source("unp720z-cm").unwrap();
-        assert!(rx.contains("GponInterfaceConfig.RXPower"));
-        assert!(tx.contains("GponInterfaceConfig.TXPower"));
-        for adapter in ["generic", "hwtc-hw", "vendor-cm-candidate", "hl202", ""] {
-            assert!(cwmp_optical_source(adapter).is_none(), "{adapter}");
-        }
     }
 }
 pub fn supports_command_provisioning(adapter: &str) -> bool {

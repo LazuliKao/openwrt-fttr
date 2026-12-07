@@ -20,5 +20,11 @@ pub const BASE: Contract = Contract {
         binding: None,
         cloud_cpe: None,
     },
-    wlan: TR098_WLAN,
+    wlan: WlanContract {
+        radio_slots: None,
+        wpa2_beacon: "11i",
+        wpa_wpa2_beacon: "WPAand11i",
+        nat_writable_exception: false,
+        passphrase_fallback: false,
+    },
 };
