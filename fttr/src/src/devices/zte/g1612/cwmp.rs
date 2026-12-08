@@ -14,6 +14,8 @@ pub const CONTRACT: Contract = Contract {
         wpa_wpa2_beacon: "WPAand11i",
         nat_writable_exception: false,
         passphrase_fallback: false,
+        radio_enabled: "RadioEnabled",
+        advertisement: "BeaconAdvertisementEnabled",
     },
     capability_groups: Capabilities {
         wan: Support::Supported,

@@ -84,6 +84,7 @@ wire_enum!(ParameterKind {
     String => "string",
     Boolean => "boolean",
     UnsignedInt => "unsignedInt",
+    Int => "int",
 });
 
 pub use crate::domain::WifiSecurity;

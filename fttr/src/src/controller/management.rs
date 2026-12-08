@@ -13,12 +13,24 @@ fn ensure_auth_association_supported(username: &str) -> io::Result<()> {
         ))
     }
 }
+
+/// ME 340 start states a bridge profile accepts before its first association.
+#[derive(Clone, Copy, Default)]
+pub enum StartState {
+    /// G.988 default: locked (1) and unbound.
+    #[default]
+    Locked,
+    /// Also unlocked (0) and unbound, as UMZQ UNP720Z ships. A foreign
+    /// pointer is rejected in both states.
+    UnlockedUnbound,
+}
 pub fn configure(
     session: &mut OmciSession,
     instance: u16,
     url: &str,
     vlan: u32,
     priority: u32,
+    start: StartState,
 ) -> io::Result<()> {
     let tag = management_tag(vlan, priority)?;
     ensure_auth_association_supported(&crate::startup_config::get().acs_username)?;
@@ -41,8 +53,11 @@ pub fn configure(
     let admin = original[0].1.unsigned().unwrap();
     let pointer = original[1].1.unsigned().unwrap();
     let old_tag = original[2].1.unsigned().unwrap();
-    if !(admin == 1 && pointer == 0xffff && old_tag == 0xffff) && !(admin <= 1 && pointer == 0x8001)
-    {
+    let unbound = match start {
+        StartState::Locked => admin == 1 && pointer == 0xffff && old_tag == 0xffff,
+        StartState::UnlockedUnbound => admin <= 1 && pointer == 0xffff && old_tag == 0xffff,
+    };
+    if !unbound && !(admin <= 1 && pointer == 0x8001) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "foreign OMCI ACS association",
@@ -254,10 +269,95 @@ mod tests {
             steps: steps.clone(),
             pending: None,
         });
-        assert!(configure(&mut session, 0x401, url, 46, 0)
-            .unwrap_err()
-            .to_string()
-            .contains("readback mismatch"));
+        assert!(
+            configure(&mut session, 0x401, url, 46, 0, StartState::Locked)
+                .unwrap_err()
+                .to_string()
+                .contains("readback mismatch")
+        );
+        assert!(steps.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn unlocked_unbound_association_is_configured_in_place() {
+        let url = "http://acs.invalid/";
+        let mut part = vec![0; 25];
+        part[..url.len()].copy_from_slice(url.as_bytes());
+        let mut set_part = vec![0x40, 0];
+        set_part.extend_from_slice(&part);
+        let steps = Arc::new(Mutex::new(VecDeque::from([
+            // Administrative state already unlocked; pointer and tag unbound.
+            step(0x49, 340, &[0xe0, 0], 0, &[0, 255, 255, 255, 255]),
+            step(0x49, 157, &[0x80, 0], 5, &[]),
+            step(0x44, 157, &[], 0, &[]),
+            step(0x48, 157, &set_part, 0, &[]),
+            step(0x49, 157, &[0x40, 0], 0, &part),
+            step(0x48, 157, &[0x80, 0, 1], 0, &[]),
+            step(0x49, 157, &[0x80, 0], 0, &[1]),
+            step(0x49, 137, &[0xc0, 0], 5, &[]),
+            step(0x44, 137, &[0, 0, 2, 0], 0, &[]),
+            step(0x49, 137, &[0xc0, 0], 0, &[0, 0, 2, 0]),
+            step(0x48, 340, &[0x60, 0, 0x80, 1, 0, 46], 0, &[]),
+            step(0x49, 340, &[0x60, 0], 0, &[0x80, 1, 0, 46]),
+            step(0x48, 340, &[0x80, 0, 0], 0, &[]),
+            step(0x49, 340, &[0xe0, 0], 0, &[0, 0x80, 1, 0, 46]),
+        ])));
+        let mut session = OmciSession::new(Script {
+            steps: steps.clone(),
+            pending: None,
+        });
+        configure(&mut session, 0x401, url, 46, 0, StartState::UnlockedUnbound).unwrap();
+        assert!(steps.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn locked_policy_still_rejects_an_unlocked_unbound_server() {
+        let steps = Arc::new(Mutex::new(VecDeque::from([step(
+            0x49,
+            340,
+            &[0xe0, 0],
+            0,
+            &[0, 255, 255, 255, 255],
+        )])));
+        let mut session = OmciSession::new(Script {
+            steps: steps.clone(),
+            pending: None,
+        });
+        assert!(configure(
+            &mut session,
+            0x401,
+            "http://acs.invalid/",
+            46,
+            0,
+            StartState::Locked
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("foreign OMCI ACS association"));
+        assert!(steps.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn unlocked_foreign_association_is_still_rejected() {
+        let steps = Arc::new(Mutex::new(VecDeque::from([step(
+            0x49,
+            340,
+            &[0xe0, 0],
+            0,
+            &[0, 3, 0, 0, 46],
+        )])));
+        let mut session = OmciSession::new(Script {
+            steps: steps.clone(),
+            pending: None,
+        });
+        assert!(configure(
+            &mut session,
+            0x401,
+            "http://acs.invalid/",
+            46,
+            0,
+            StartState::UnlockedUnbound
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("foreign OMCI ACS association"));
         assert!(steps.lock().unwrap().is_empty());
     }
     #[test]
@@ -269,6 +369,9 @@ mod tests {
     }
 }
 pub fn bootstrap(session: &mut OmciSession, onu: u8, instance: u16) {
+    bootstrap_with_start(session, onu, instance, StartState::Locked);
+}
+pub fn bootstrap_with_start(session: &mut OmciSession, onu: u8, instance: u16, start: StartState) {
     let serial = super::service::onu_serial(onu);
     let Some(serial) = serial else {
         return;
@@ -282,6 +385,7 @@ pub fn bootstrap(session: &mut OmciSession, onu: u8, instance: u16) {
         &desired.acs_url,
         desired.vlan,
         desired.priority,
+        start,
     );
     crate::provisioning::management_result(
         &serial,

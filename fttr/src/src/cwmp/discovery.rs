@@ -47,6 +47,10 @@ pub fn specialization(optical_vendor: &str, product_class: &str) -> Option<&'sta
     {
         return Some(&crate::devices::zte::g1612::cwmp::CONTRACT);
     }
+    #[cfg(feature = "device-umzq")]
+    if let Some(contract) = crate::devices::umzq::specialization(optical_vendor, product_class) {
+        return Some(contract);
+    }
     let _ = (optical_vendor, product_class);
     None
 }
@@ -65,15 +69,47 @@ mod tests {
             .map(|f| Evidence {
                 path: f.path(P, C),
                 writable: Some(true),
-                kind: Some(if f.name == w.service.name {
-                    ScalarType::String
-                } else if w.enabled.is_some_and(|e| e.name == f.name) {
-                    ScalarType::Boolean
-                } else {
-                    ScalarType::UnsignedInt
-                }),
+                kind: Some(f.kind),
             })
             .collect()
+    }
+    #[test]
+    fn cm_mark_names_are_distinct_from_the_plain_cm_candidate() {
+        let ppp = format!("{P}WANPPPConnection.3.");
+        // Evidence read on hardware: a writable string plus two writable xsd:int fields.
+        let names = [
+            "X_CMCC_ServiceList",
+            "X_CMCC_VLANIDMark",
+            "X_CMCC_802-1pMark",
+        ];
+        let evidence = |connection: &str| {
+            [ScalarType::String, ScalarType::Int, ScalarType::Int]
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| Evidence {
+                    path: format!("{connection}{}", names[i]),
+                    writable: Some(true),
+                    kind: Some(kind),
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = vendor::cm::BASE;
+        let marked = vendor::cm_mark::BASE;
+        assert_eq!(marked.vendor, plain.vendor);
+        assert!(!marked.writes_verified);
+        for connection in [C, ppp.as_str()] {
+            let Resolution::Matched(found) = match_wan(&evidence(connection), P, connection) else {
+                panic!("missing match")
+            };
+            assert_eq!(found.id, marked.id);
+        }
+        // The same names without the suffix, or typed unsignedInt, are not this candidate.
+        let mut values = evidence(C);
+        values[1].path = format!("{C}X_CMCC_VLANID");
+        assert!(matches!(match_wan(&values, P, C), Resolution::Incomplete));
+        let mut values = evidence(C);
+        values[2].kind = Some(ScalarType::UnsignedInt);
+        assert!(matches!(match_wan(&values, P, C), Resolution::Incomplete));
     }
     #[test]
     fn exact_paths_select_vendor_but_do_not_authorize_unverified_writes() {

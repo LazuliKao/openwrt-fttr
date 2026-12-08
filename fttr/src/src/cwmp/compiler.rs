@@ -21,9 +21,13 @@ pub fn compile_wlan(
     }
     let root = format!("{}.", endpoints.resolve(&intent.endpoint)?);
     let mut output = Vec::new();
+    // A parameter is written once: on firmwares whose radio switch is `Enable`
+    // itself, the enabled intent and the radio switch name the same parameter.
     let mut add = |name: &str, value: String, kind, secret| {
+        let path = format!("{root}{name}");
+        output.retain(|p: &Parameter| p.name != path);
         output.push(Parameter {
-            name: format!("{root}{name}"),
+            name: path,
             value,
             kind,
             secret,
@@ -40,14 +44,19 @@ pub fn compile_wlan(
     }
     if let Some(value) = intent.broadcast {
         add(
-            "BeaconAdvertisementEnabled",
+            contract.wlan.advertisement,
             if value { "1" } else { "0" }.into(),
             ParameterKind::Boolean,
             false,
         );
     }
     if intent.enabled.unwrap_or(true) {
-        add("RadioEnabled", "1".into(), ParameterKind::Boolean, false);
+        add(
+            contract.wlan.radio_enabled,
+            "1".into(),
+            ParameterKind::Boolean,
+            false,
+        );
     }
     let security = intent.security.or_else(|| {
         intent
@@ -406,15 +415,20 @@ pub fn compile_wan(
             ParameterKind::Boolean,
         );
     }
+    // The wire type follows the type the device reported for the field.
+    let number = |kind| match kind {
+        super::contract::ValueKind::Int => ParameterKind::Int,
+        _ => ParameterKind::UnsignedInt,
+    };
     add(
         w.vlan.path(&parent, &connection),
         vlan.to_string(),
-        ParameterKind::UnsignedInt,
+        number(w.vlan.kind),
     );
     add(
         w.priority.path(&parent, &connection),
         intent.priority.to_string(),
-        ParameterKind::UnsignedInt,
+        number(w.priority.kind),
     );
     if !intent.bindings.is_empty() {
         let plan = compile_binding(
