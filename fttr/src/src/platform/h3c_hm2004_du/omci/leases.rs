@@ -39,7 +39,12 @@ fn grant_control(id: u8, floors: &[AtomicU16; 16]) -> u32 {
     let floor = if allocation_enabled_after_lease(BUSINESS_ALLOCATIONS.load(Ordering::SeqCst), id) {
         floors[id as usize].load(Ordering::SeqCst)
     } else {
-        0
+        // OpenWrt HL202 sends OMCC on business Alloc-ID 257 before persistent
+        // business ownership exists. A zero floor leaves an ONU at O5 without
+        // upstream grants, so it stops sending keepalives and is torn down
+        // after the 15s evidence timeout. Keep the same 60-byte floor used for
+        // management until the device adapter takes ownership.
+        60
     };
     0x11000000 | u32::from(floor)
 }
@@ -256,7 +261,7 @@ mod tests {
             15
         ));
         forget_business_allocation(15);
-        assert_eq!(business_grant_control(15), 0x11000000);
+        assert_eq!(business_grant_control(15), 0x1100003c);
         // Initial identity reads still get the management floor, but cannot
         // create or retain a business allocation.
         assert_eq!(management_grant_control(15), 0x1100003c);
