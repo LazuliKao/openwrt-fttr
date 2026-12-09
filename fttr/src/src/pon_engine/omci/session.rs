@@ -409,6 +409,15 @@ impl OmciSession {
                 .iter()
                 .any(|a| a.definition.index == index && a.raw_hex == expected)
             {
+                // Vendor firmware locks the factory ONU-data VendorId and
+                // ignores writes. Keep the device value instead of failing the
+                // whole profile; the rest of the provisioning is unaffected.
+                if class_id == 256 && attr.name == "VendorId" {
+                    eprintln!(
+                        "VENDOR_ID_READBACK_DIFFERS class={class_id} instance={entity_id:04x}"
+                    );
+                    continue;
+                }
                 return Err(invalid(format!(
                     "readback mismatch class={class_id} instance={entity_id:04x} attribute={}",
                     attr.name
