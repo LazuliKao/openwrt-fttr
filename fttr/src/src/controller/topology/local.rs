@@ -194,6 +194,16 @@ pub(super) fn collect_with(mut read: impl FnMut(&str, &str) -> Option<Value>) ->
             if let Some(interfaces) = radio.get("interfaces").and_then(Value::as_array) {
                 for interface in interfaces {
                     if let Some(name) = text(interface, "ifname").filter(|s| valid_interface(s)) {
+                        // hostapd only publishes a ubus object for AP (and mesh)
+                        // mode. Station/adhoc interfaces belong to wpa_supplicant,
+                        // so `hostapd.<ifname>.get_clients` returns "Not found" and
+                        // would wrongly clear `association_complete`, surfacing as
+                        // "some data sources unavailable: hostapd.phy0-sta0...".
+                        let mode =
+                            text(&interface["config"], "mode").unwrap_or_else(|| "ap".into());
+                        if matches!(mode.as_str(), "sta" | "adhoc") {
+                            continue;
+                        }
                         names.insert(name, text(&interface["config"], "ssid"));
                     }
                 }
