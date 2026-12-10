@@ -427,6 +427,17 @@ fn read(
         session.get_attributes(class, entity, mask)
     }) {
         Ok(block) => match parse(&block, optical) {
+            // A raw RX value of 0 is not "0 dBm": it is what an ONU without
+            // working DDM reports for an attribute it cannot measure. Passing
+            // it through as a real reading makes the UI claim a dangerously
+            // strong receive signal (0 dBm sits far above the -3 dBm overload
+            // threshold) and raise a bogus "optical input too strong" warning.
+            // TX (mask 0x0004) keeps the raw value: a powered-down laser
+            // legitimately reads 0 there.
+            Some((0.0, _)) if optical && mask == 0x0040 => (
+                None,
+                MeasurementEvidence::unavailable(source, unit, "receiver_reports_no_measurement"),
+            ),
             Some((value, raw)) => (
                 Some(value),
                 MeasurementEvidence::observed(source, unit, raw),
