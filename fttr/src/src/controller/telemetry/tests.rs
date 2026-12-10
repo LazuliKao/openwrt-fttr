@@ -44,6 +44,24 @@ fn measurement_with_raw_evidence_when_omci_get_succeeds() {
 }
 
 #[test]
+fn unavailable_when_receiver_reports_raw_zero_instead_of_zero_dbm() {
+    // ONUs without working DDM answer the RX attribute with raw 0. Treating
+    // that as 0 dBm makes the UI report a dangerously strong signal.
+    let mut session = OmciSession::new(GetTransport {
+        request: None,
+        result: 0,
+        octets: [0, 0],
+    });
+    let (value, evidence) = read(&mut session, (263, 0x8001, 0x0040), true);
+    assert_eq!(value, None);
+    assert_eq!(
+        evidence.reason.as_deref(),
+        Some("receiver_reports_no_measurement")
+    );
+    assert_eq!(evidence.raw, None);
+}
+
+#[test]
 fn unavailable_with_protocol_reason_when_omci_get_is_unsupported() {
     let mut session = OmciSession::new(GetTransport {
         request: None,
