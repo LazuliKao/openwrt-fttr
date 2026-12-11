@@ -673,6 +673,7 @@ async fn run_async(platform: PlatformContext) {
             let (mut tx_ok, mut tx_errors, mut rx_frames, mut rx_errors) = (0u64, 0u64, 0u64, 0u64);
             let (mut grants, mut grant_errors) = (0u64, 0u64);
             let (mut rx_valid, mut rx_bad_crc_or_length) = (0u64, 0u64);
+            let mut online_probes = 0u64;
             // Only one quiet-window activation at a time. B4 event bits
             // 16..31 map directly to ONU-ID slots 0..15; no ACK is guessed.
             let mut ranging: Option<RangingSession> = None;
@@ -976,6 +977,7 @@ async fn run_async(platform: PlatformContext) {
                                     allocated: false,
                                     confirmed: false,
                                     last_valid_rx: Instant::now(),
+                                    last_probe: Instant::now(),
                                 });
                                 last_grant = Instant::now() - Duration::from_secs(1);
                                 println!("[*] ONU {onu_id} assigned; requesting directed ranging");
@@ -1074,6 +1076,25 @@ async fn run_async(platform: PlatformContext) {
                     services.start(id, vendor);
                     println!("[+] ONU {id} moved to independent online set; discovery remains enabled (online={})", online.len());
                 }
+                let now = Instant::now();
+                // Nudge confirmed ONUs that have gone quiet on downstream
+                // PLOAM (e.g. HWTC K662d keeps OMCI alive but never answers
+                // REQUEST_PASSWORD). Idle-triggered and rate-limited by
+                // RangingSession::probe_due so quiet links stay quiet.
+                for session in online.values_mut() {
+                    if !session.probe_due(now) {
+                        continue;
+                    }
+                    session.note_probe(now);
+                    let frame = PloamFrame::new(session.id, PLOAM_REQUEST_PASSWORD, [0; 10]);
+                    match bosa::send_ploam_msg(&frame.to_bytes()) {
+                        Ok(()) => {
+                            tx_ok += 1;
+                            online_probes += 1;
+                        }
+                        Err(_) => tx_errors += 1,
+                    }
+                }
                 let expired: Vec<_> = online
                     .iter()
                     .filter(|(_, session)| session.expired(Instant::now()))
@@ -1104,7 +1125,7 @@ async fn run_async(platform: PlatformContext) {
                 }
 
                 if last_report.elapsed() >= Duration::from_secs(30) {
-                    println!("[*] PLOAM counters: SPI TX accepted={tx_ok}, TX errors={tx_errors}, serial grants={grants}, grant errors={grant_errors}, upstream frames={rx_frames}, valid frames={rx_valid}, bad CRC/length={rx_bad_crc_or_length}, RX errors={rx_errors}");
+                    println!("[*] PLOAM counters: SPI TX accepted={tx_ok}, TX errors={tx_errors}, serial grants={grants}, grant errors={grant_errors}, online probes={online_probes}, upstream frames={rx_frames}, valid frames={rx_valid}, bad CRC/length={rx_bad_crc_or_length}, RX errors={rx_errors}");
                     last_report = Instant::now();
                 }
 
@@ -1248,6 +1269,7 @@ mod lifecycle_tests {
             allocated: true,
             confirmed: true,
             last_valid_rx: start,
+            last_probe: start,
         };
         let later = start + Duration::from_secs(14);
         session.observe(&PloamFrame::new(2, 4, [0; 10]).to_bytes(), later);
@@ -1255,10 +1277,12 @@ mod lifecycle_tests {
         bad[3] ^= 1;
         session.observe(&bad, later);
         session.observe(&bad[..12], later);
-        assert!(session.expired(start + Duration::from_secs(15)));
+        // Confirmed evidence now has a 120s keepalive window, so a 15s gap
+        // without downstream PLOAM frames no longer expires the session.
+        assert!(!session.expired(start + Duration::from_secs(15)));
         session.observe(&PloamFrame::new(1, 4, [0; 10]).to_bytes(), later);
         assert!(!session.expired(start + Duration::from_secs(15)));
-        assert!(session.expired(later + Duration::from_secs(15)));
+        assert!(session.expired(later + Duration::from_secs(107)));
         // A measured but never confirmed activation must not remain O4 forever.
         session.confirmed = false;
         assert!(session.expired(start + Duration::from_secs(10)));

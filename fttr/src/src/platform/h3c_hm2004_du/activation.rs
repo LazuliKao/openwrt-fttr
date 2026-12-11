@@ -35,6 +35,7 @@ pub(crate) struct RangingSession {
     pub allocated: bool,
     pub confirmed: bool,
     pub last_valid_rx: Instant,
+    pub last_probe: Instant,
 }
 impl RangingSession {
     pub fn observe(&mut self, bytes: &[u8], now: Instant) {
@@ -42,9 +43,22 @@ impl RangingSession {
             self.last_valid_rx = now;
         }
     }
+    pub fn probe_due(&self, now: Instant) -> bool {
+        self.confirmed
+            && now.duration_since(self.last_valid_rx) >= Duration::from_secs(5)
+            && now.duration_since(self.last_probe) >= Duration::from_secs(5)
+    }
+    pub fn note_probe(&mut self, now: Instant) {
+        self.last_probe = now;
+    }
     pub fn expired(&self, now: Instant) -> bool {
         if self.confirmed {
-            now.duration_since(self.last_valid_rx) >= Duration::from_secs(15)
+            // Confirmed ONUs that do not answer PLOAM probes (e.g. HWTC K662d)
+            // remain fully reachable via OMCI and must not be torn down just
+            // because no downstream PLOAM frame is seen for a short gap. Give
+            // them a two-minute keepalive window so other liveness signals can
+            // carry the state transition.
+            now.duration_since(self.last_valid_rx) >= Duration::from_secs(120)
         } else {
             now.duration_since(self.started) >= Duration::from_secs(10)
         }
@@ -109,13 +123,47 @@ mod tests {
             allocated: true,
             confirmed: true,
             last_valid_rx: start,
+            last_probe: start,
         };
         let mut disconnected = make(1);
         let mut connected = make(2);
         let frame = PloamFrame::new(2, 4, [0; 10]).to_bytes();
-        disconnected.observe(&frame, start + Duration::from_secs(14));
-        connected.observe(&frame, start + Duration::from_secs(14));
-        assert!(disconnected.expired(start + Duration::from_secs(16)));
-        assert!(!connected.expired(start + Duration::from_secs(16)));
+        // 100s is comfortably below the 120s confirmed-evidence window.
+        disconnected.observe(&frame, start + Duration::from_secs(100));
+        connected.observe(&frame, start + Duration::from_secs(100));
+        // Disconnected ONU's 120s last_valid_rx gap expires at start + 120s.
+        assert!(disconnected.expired(start + Duration::from_secs(121)));
+        // Connected ONU got fresh rx at 100s → still alive at 121s.
+        assert!(!connected.expired(start + Duration::from_secs(121)));
+    }
+
+    #[test]
+    fn online_keepalive_probes_are_idle_triggered_and_rate_limited() {
+        let start = Instant::now();
+        let mut session = RangingSession {
+            id: 1,
+            serial: [0; 8],
+            started: start,
+            armed: true,
+            matched: true,
+            measured: Some(248248),
+            ranged: Some(start),
+            allocated: true,
+            confirmed: true,
+            last_valid_rx: start,
+            last_probe: start,
+        };
+        assert!(!session.probe_due(start + Duration::from_secs(4)));
+        assert!(session.probe_due(start + Duration::from_secs(5)));
+        session.note_probe(start + Duration::from_secs(5));
+        assert!(!session.probe_due(start + Duration::from_secs(9)));
+        assert!(session.probe_due(start + Duration::from_secs(10)));
+        session.observe(
+            &PloamFrame::new(1, 4, [0; 10]).to_bytes(),
+            start + Duration::from_secs(10),
+        );
+        assert!(!session.probe_due(start + Duration::from_secs(14)));
+        session.confirmed = false;
+        assert!(!session.probe_due(start + Duration::from_secs(20)));
     }
 }
