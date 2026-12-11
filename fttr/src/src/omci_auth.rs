@@ -226,10 +226,12 @@ pub(crate) fn authenticate(
                 epoch,
             },
         );
-        (
-            policy,
-            r.config.as_ref().is_some_and(|c| c.allows_sn(&serial)),
-        )
+        // Policy::Disabled explicitly opts out of credential checks, so serial
+        // allow-list must not still gate admission. Other policies keep the
+        // configured-SN whitelist as an extra admission guard.
+        let sn_allowed = matches!(policy, Policy::Disabled)
+            || r.config.as_ref().is_some_and(|c| c.allows_sn(&serial));
+        (policy, sn_allowed)
     };
     let mut reported = Reported::default();
     let result = (|| {
