@@ -41,6 +41,11 @@ pub(crate) fn matches_cwmp_identity(optical_sn: &str, product_class: &str, seria
     if cwmp::vendor::ct::matches_identity(optical_sn, product_class, serial) {
         return true;
     }
+    // Generic fallback: vendors commonly embed the optical serial in the CWMP
+    // serial; a unique containment match binds the pending device to it.
+    if optical_sn.len() >= 8 && serial.contains(optical_sn) {
+        return true;
+    }
     let _ = (optical_sn, product_class, serial);
     false
 }
@@ -901,6 +906,24 @@ mod tests {
             "CLASS",
             "SERIAL"
         ));
+        // Generic fallback for unrecognized vendors: the CWMP serial embeds
+        // the optical serial, so a pending device binds to its Inform.
+        assert!(matches_cwmp_identity(
+            "ZTEGD969E937",
+            "G7615AV5",
+            "ZTEGD969E937"
+        ));
+        assert!(matches_cwmp_identity(
+            "ZTEGD969E937",
+            "G7615AV5",
+            "XZTEGD969E937X"
+        ));
+        assert!(!matches_cwmp_identity("SHORT", "G7615AV5", "SHORT"));
+        assert!(!matches_cwmp_identity(
+            "ZTEGD969E937",
+            "G7615AV5",
+            "OTHER968E937"
+        ));
     }
 
     #[cfg(feature = "device-umzq")]
@@ -913,9 +936,10 @@ mod tests {
         assert!(matches_cwmp_identity(sn, "UNP720Z", "UMZQ00000002"));
         assert!(matches_cwmp_identity("OTHER-SN", "UNP720Z", "ANOTHER-SN"));
         assert!(matches_cwmp_adapter("umzq", sn, "UNP720Z", "anything"));
-        // A different model is not this device.
-        assert!(!matches_cwmp_identity(sn, "OTHER-DEVICE", sn));
+        // A different model is not this device under the umzq rule, but the
+        // generic containment fallback still binds same-serial records.
         assert!(!matches_cwmp_adapter("umzq", sn, "OTHER-DEVICE", sn));
+        assert!(matches_cwmp_identity(sn, "OTHER-DEVICE", sn));
         // The generic bridge and the other families keep their original rules.
         assert!(!matches_cwmp_adapter("generic", sn, "UNP720Z", sn));
         assert!(!matches_cwmp_adapter("hl202", sn, "UNP720Z", sn));

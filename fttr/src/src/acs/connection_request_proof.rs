@@ -39,6 +39,13 @@ pub(super) fn target(device: &Device, config: &ConnectionRequest) -> Result<Targ
     if urls.next().is_some() {
         return Err(Outcome::InvalidUrl);
     }
+    if !config.path.is_empty() {
+        let (scheme, rest) = url.split_once("://").ok_or(Outcome::InvalidUrl)?;
+        let boundary = rest.find(['/', '?']).unwrap_or(rest.len());
+        let authority = &rest[..boundary];
+        let rewritten = format!("{scheme}://{authority}{}", config.path);
+        return Target::parse(&rewritten, &device.peer).map(|t| t.effective(config));
+    }
     Target::parse(url, &device.peer).map(|t| t.effective(config))
 }
 

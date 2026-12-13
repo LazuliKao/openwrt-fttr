@@ -447,3 +447,15 @@ fn configured_port_is_used_without_changing_inform_peer_or_path() {
     assert_eq!(outcome, Outcome::Accepted { http_status: 204 });
     assert!(cpe.join().unwrap().starts_with("GET /tr69 HTTP/1.1\r\n"));
 }
+
+#[test]
+fn manual_path_overrides_the_reported_url_suffix() {
+    let fixture = fixture("http://127.0.0.1:7547/reported/tr69");
+    let mut credentials = credentials();
+    credentials.path = "/forced/cr".into();
+    let device = fixture.0.state.lock().unwrap().devices.get(DEVICE).unwrap();
+    let target = super::connection_request_proof::target(device, &credentials).unwrap();
+
+    assert_eq!(target.suffix, "/forced/cr");
+    assert_eq!(target.address.port(), credentials.port.get());
+}

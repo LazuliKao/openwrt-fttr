@@ -41,6 +41,31 @@ fn connection_request_preserves_explicit_credentials_through_template_expansion(
 }
 
 #[test]
+fn connection_request_path_defaults_to_auto_inference() {
+    let config = parse(DEVICE).unwrap();
+
+    assert!(config.devices[0].connection_request.path.is_empty());
+}
+
+#[test]
+fn connection_request_path_is_preserved_when_configured() {
+    let text = format!("{DEVICE} option connection_request_path '/cwmp/cr'\n");
+
+    let config = parse(&text).unwrap();
+
+    assert_eq!(config.devices[0].connection_request.path, "/cwmp/cr");
+}
+
+#[test]
+fn connection_request_rejects_invalid_manual_paths() {
+    for path in ["cwmp", "/a b", "/a?b", "/a#b", "/../b", "/a\\b"] {
+        let text = format!("{DEVICE} option connection_request_path '{path}'\n");
+
+        assert!(parse(&text).is_err(), "accepted {path}");
+    }
+}
+
+#[test]
 fn connection_request_toggle_changes_revision_without_changing_credentials() {
     let text = format!("{DEVICE} option connection_request '0'\n option connection_request_username 'existing user'\n option connection_request_password 'existing secret'\n");
     let disabled = parse(&text).unwrap();

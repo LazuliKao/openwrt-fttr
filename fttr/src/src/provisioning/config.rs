@@ -327,6 +327,26 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                 .parse::<std::num::NonZeroU16>()
                 .map_err(|_| format!("{id}: connection_request_port must be 1..65535"))?
         };
+        let path = {
+            let raw = s.get("connection_request_path");
+            if raw.is_empty() {
+                String::new()
+            } else {
+                let trimmed = raw.trim();
+                if !trimmed.starts_with('/')
+                    || trimmed.contains(['?', '#', '\\'])
+                    || trimmed.contains("..")
+                    || trimmed
+                        .bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                {
+                    return Err(format!(
+                        "{id}: connection_request_path must start with '/' and contain no relative, query or whitespace segments"
+                    ));
+                }
+                trimmed.to_owned()
+            }
+        };
         let connection_request = super::model::ConnectionRequest {
             enabled: boolean(s.get("connection_request"), device::CONNECTION_REQUEST)
                 .map_err(|error| format!("{id}: connection_request: {error}"))?,
@@ -338,6 +358,7 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             defaults: use_defaults,
             username: s.get("connection_request_username").into(),
             password: s.get("connection_request_password").into(),
+            path,
             port,
             ..Default::default()
         };

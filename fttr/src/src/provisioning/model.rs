@@ -243,6 +243,9 @@ pub struct ConnectionRequest {
     pub defaults: bool,
     pub username: String,
     pub password: String,
+    /// Manual connection-request path suffix; empty means infer from the
+    /// device's reported ConnectionRequestURL.
+    pub path: String,
     pub port: std::num::NonZeroU16,
     pub(crate) authorization: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -256,6 +259,7 @@ impl Default for ConnectionRequest {
             defaults: device::CONNECTION_REQUEST_DEFAULTS,
             username: String::new(),
             password: String::new(),
+            path: String::new(),
             port: const {
                 match std::num::NonZeroU16::new(device::CONNECTION_REQUEST_PORT) {
                     Some(port) => port,
@@ -293,6 +297,7 @@ impl ConnectionRequest {
             && self.defaults == other.defaults
             && self.username == other.username
             && self.password == other.password
+            && self.path == other.path
             && self.port == other.port
             && std::sync::Arc::ptr_eq(&self.authorization, &other.authorization)
     }
