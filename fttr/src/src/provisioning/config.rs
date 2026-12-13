@@ -124,6 +124,11 @@ pub(super) fn sections_from_view(
             {
                 return Err(format!("acs_bridge {key} requires one scalar option"));
             }
+            if matches!(section.kind.as_str(), "dns_redirect" | "dns_redirect_rule")
+                && (option.is_list || section.options.contains_key(key))
+            {
+                return Err(format!("{} {key} requires one scalar option", section.kind));
+            }
             if section.kind == "acs_redirect"
                 && matches!(
                     key.as_str(),

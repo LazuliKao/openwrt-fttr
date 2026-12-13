@@ -13,6 +13,8 @@ use std::{
 #[path = "management_command.rs"]
 mod command;
 use command::run;
+#[path = "management_network/dns_redirect.rs"]
+pub(super) mod dns_redirect;
 #[path = "management_network/verification.rs"]
 mod verification;
 #[cfg(test)]
@@ -43,6 +45,8 @@ pub struct Desired {
     password: String,
     #[serde(default)]
     pub management_gateway: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) dns_redirect: Option<dns_redirect::Config>,
     #[serde(default)]
     pub devices: BTreeMap<String, String>,
 }
@@ -167,6 +171,7 @@ impl Desired {
             username,
             password,
             management_gateway: false,
+            dns_redirect: None,
             devices: BTreeMap::new(),
         })
     }
@@ -178,7 +183,42 @@ impl Desired {
         format!("{hash:016x}")
     }
     fn public(&self) -> Value {
-        json!({"enabled":self.enabled,"mode":if self.automatic {"auto"} else {"manual"},"vlan":self.management.vlans,"priority":self.management.priority,"address":format!("{}/{}",self.address,self.prefix),"acs_url":self.management.acs_url,"port":self.port,"path":self.path,"dhcp_enabled":self.dhcp,"management_gateway":self.management_gateway})
+        let mut view = json!({"enabled":self.enabled,"mode":if self.automatic {"auto"} else {"manual"},"vlan":self.management.vlans,"priority":self.management.priority,"address":format!("{}/{}",self.address,self.prefix),"acs_url":self.management.acs_url,"port":self.port,"path":self.path,"dhcp_enabled":self.dhcp,"management_gateway":self.management_gateway});
+        if let Some(config) = self.dns() {
+            view["dns_redirect"] = json!({"enabled":true,"advertise_dns":config.advertise_dns,"rule_count":config.domains.len()});
+        }
+        view
+    }
+    fn dns(&self) -> Option<&dns_redirect::Config> {
+        self.dns_redirect.as_ref().filter(|_| self.enabled)
+    }
+    fn previous_dns<'a>(&self, previous: Option<&'a Desired>) -> Option<&'a Desired> {
+        self.dns()?;
+        previous.filter(|p| p.dns().is_some() && self.address != p.address)
+    }
+    fn advertise_dns(&self) -> bool {
+        self.dhcp && self.dns().is_some_and(|c| c.advertise_dns)
+    }
+    fn dhcp_options(&self) -> Vec<String> {
+        vec![
+            if self.management_gateway {
+                format!("3,{}", self.address)
+            } else {
+                "3".into()
+            },
+            if self.advertise_dns() {
+                format!("6,{}", self.address)
+            } else {
+                "6".into()
+            },
+        ]
+    }
+    fn previous_network(&self, previous: &Desired) -> Desired {
+        let mut previous = previous.clone();
+        if !self.advertise_dns() {
+            previous.dns_redirect = None;
+        }
+        previous
     }
 }
 fn cidr(value: &str) -> Result<(Ipv4Addr, u8), String> {
@@ -396,7 +436,7 @@ fn start(desired: Desired, apply: bool, fresh_grant: bool) -> Result<Value, Stri
     if !c.requires_apply {
         c.error = None;
     }
-    finish_spawn(&mut c, spawn(move || execute(desired, apply)))?;
+    finish_spawn(&mut c, spawn(move || execute(desired, apply, !fresh_grant)))?;
     Ok(json!({"started":true,"mode":if apply {"apply"} else {"plan"}}))
 }
 fn spawn(work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
@@ -494,7 +534,7 @@ pub(super) fn tick(desired: Option<&Desired>, cwmp_business_ready: bool) {
 fn restore(d: Desired) {
     let previous = coordinator().lock().unwrap().journal.previous.clone();
     let result = verify_network(&d, previous.as_ref())
-        .and_then(|_| configure_listener(&d, previous.as_ref()));
+        .and_then(|_| configure_services(&d, previous.as_ref()));
     let mut c = coordinator().lock().unwrap();
     c.busy = false;
     match result.and_then(|_| persist(&mut c)) {
@@ -688,15 +728,10 @@ fn expected(d: &Desired) -> Sections {
                 .map(|v| format!("br-lan.{v}"))
                 .collect(),
         );
-    let dhcp_options = if d.management_gateway {
-        vec![format!("3,{}", d.address), "6".into()]
-    } else {
-        vec!["3".into(), "6".into()]
-    };
     out.get_mut("dhcp.fttr_tr069")
         .unwrap()
         .options
-        .insert("dhcp_option".into(), dhcp_options);
+        .insert("dhcp_option".into(), d.dhcp_options());
     add_section(
         &mut out,
         "firewall.fttr_tr069",
@@ -756,7 +791,27 @@ fn expected(d: &Desired) -> Sections {
             ("enabled", if d.enabled { "1" } else { "0" }),
         ],
     );
+    if d.dns().is_some() {
+        out.insert(dns_redirect::FIREWALL_ID.into(), dns_firewall_rule());
+    }
     out
+}
+fn dns_firewall_rule() -> Section {
+    Section {
+        kind: "rule".into(),
+        options: [
+            ("name", dns_redirect::FIREWALL_NAME.to_owned()),
+            ("src", "fttr_tr069".into()),
+            ("family", "ipv4".into()),
+            ("proto", "tcp udp".into()),
+            ("dest_port", dns_redirect::PORT.to_string()),
+            ("mark", format!("{:#x}", dns_redirect::MARK)),
+            ("target", "ACCEPT".into()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), vec![value]))
+        .collect(),
+    }
 }
 fn add_section(out: &mut Sections, id: &str, kind: &str, fields: &[(&str, &str)]) {
     out.insert(
@@ -811,7 +866,7 @@ fn resources(d: &Desired, previous: Option<&Desired>) -> Sections {
             }
         }
         if previous.address != d.address || previous.prefix != d.prefix {
-            for (id, mut s) in expected(previous)
+            for (id, mut s) in expected(&d.previous_network(previous))
                 .into_iter()
                 .filter(|(id, _)| id == "network.fttr_tr069" || id.starts_with("dhcp."))
             {
@@ -860,10 +915,30 @@ fn plan_resources(
     previous: Option<&Desired>,
     actual: &Sections,
 ) -> Result<Vec<Action>, String> {
+    if d.dns().is_some() && previous.is_some_and(|p| p.acs_enabled && p.port == dns_redirect::PORT)
+    {
+        return Err("previous ACS port conflicts with the management DNS listener".into());
+    }
     let desired = resources(d, previous);
     let mut actions = Vec::new();
     let members = &desired["network.fttr_tr069_bridge"].options["ports"];
     for (id, s) in actual {
+        if id == dns_redirect::FIREWALL_ID {
+            let owned = dns_firewall_rule();
+            if s.kind != owned.kind || s.options != owned.options {
+                return Err(format!(
+                    "reserved management DNS rule was changed externally: {id}"
+                ));
+            }
+            if !desired.contains_key(id) {
+                actions.push(Action {
+                    operation: "delete".into(),
+                    key: id.clone(),
+                    value: vec![],
+                });
+                continue;
+            }
+        }
         if (id == "network.fttr_tr069_vlan" || id.starts_with("network.fttr_tr069_vlan_"))
             && !owned_vlan(id, s)
         {
@@ -1012,8 +1087,30 @@ fn plan_resources(
                 value: vec![s.kind.clone()],
             });
         }
-        for (key, value) in s.options {
+        for (key, mut value) in s.options {
             let old = actual.get(&id).and_then(|s| s.options.get(&key));
+            if key == "dhcp_option" {
+                let advertises_dns = value[1] != "6";
+                let prior_dns = previous
+                    .filter(|p| id == "dhcp.fttr_tr069" && p.advertise_dns())
+                    .map(|p| format!("6,{}", p.address));
+                if advertises_dns
+                    && actual
+                        .get(&id)
+                        .is_some_and(|s| conflicting_dns_option(s, &value[1], prior_dns.as_deref()))
+                {
+                    return Err(format!(
+                        "existing DHCP DNS option conflicts with dns_redirect: {id}"
+                    ));
+                }
+                // Only the management router and DNS options are owned here.
+                value.extend(
+                    old.into_iter()
+                        .flatten()
+                        .filter(|v| !matches!(dhcp_option_kind(v), (false, Some(3 | 6))))
+                        .cloned(),
+                );
+            }
             if old != Some(&value) {
                 actions.push(Action {
                     operation: if value.len() > 1
@@ -1041,6 +1138,41 @@ fn plan_resources(
         }
     }
     Ok(actions)
+}
+fn dhcp_option_kind(raw: &str) -> (bool, Option<u8>) {
+    let mut fields = raw.split(',').map(str::trim);
+    let mut tagged = false;
+    for field in &mut fields {
+        if ["tag:", "net:", "set:", "!"]
+            .iter()
+            .any(|prefix| field.starts_with(prefix))
+        {
+            tagged = true;
+            continue;
+        }
+        let code = match field {
+            "option:router" => Some(3),
+            "option:dns-server" => Some(6),
+            field => field.parse().ok(),
+        };
+        return (tagged, code);
+    }
+    (tagged, None)
+}
+fn conflicting_dns_option(s: &Section, expected: &str, previous: Option<&str>) -> bool {
+    s.options.get("dhcp_option").into_iter().flatten().any(|v| {
+        let (tagged, code) = dhcp_option_kind(v);
+        code == Some(6)
+            && (tagged
+                || !matches!(v.as_str(), "6" | "option:dns-server")
+                    && v != expected
+                    && previous != Some(v.as_str()))
+    }) || s
+        .options
+        .get("dhcp_option_force")
+        .into_iter()
+        .flatten()
+        .any(|v| dhcp_option_kind(v).1 == Some(6))
 }
 fn apply(actions: &[Action]) -> Result<(), String> {
     let staging_dir =
@@ -1151,6 +1283,18 @@ fn apply(actions: &[Action]) -> Result<(), String> {
     Ok(())
 }
 fn runtime_plan(d: &Desired, previous: Option<&Desired>, actions: &mut Vec<Action>) {
+    if dns_redirect::needs_reconcile(d, previous) {
+        actions.push(Action {
+            operation: "configure_listener".into(),
+            key: "management.dns_redirect".into(),
+            value: vec![if d.dns().is_some() {
+                "enable"
+            } else {
+                "disable"
+            }
+            .into()],
+        });
+    }
     #[cfg(feature = "acs")]
     if !crate::acs::configuration_matches(
         d.enabled && d.acs_enabled,
@@ -1237,8 +1381,38 @@ fn configure_listener(d: &Desired, previous: Option<&Desired>) -> Result<(), Str
         }
     }
 }
-fn execute(d: Desired, apply_authorized: bool) {
-    let previous = coordinator().lock().unwrap().journal.previous.clone();
+fn configure_services(d: &Desired, previous: Option<&Desired>) -> Result<(), String> {
+    let dns = dns_redirect::configure(d, previous);
+    let acs = configure_listener(d, previous);
+    dns.and(acs)
+}
+
+fn execute(d: Desired, apply_authorized: bool, periodic: bool) {
+    let (previous, applied_dns) = {
+        let c = coordinator().lock().unwrap();
+        (
+            c.journal.previous.clone(),
+            c.journal
+                .applied
+                .clone()
+                .filter(|a| a.dns().is_some() && !c.journal.pending),
+        )
+    };
+    if periodic && !apply_authorized {
+        if let Some(applied) = applied_dns {
+            // Keep the last granted DNS revision running while a manual change
+            // awaits apply. Explicit management_plan is strictly read-only.
+            if let Err(error) = dns_redirect::configure(&applied, previous.as_ref()) {
+                let mut c = coordinator().lock().unwrap();
+                c.set_ready(false);
+                c.error = Some(error);
+                c.state = Phase::RetryWait;
+                c.next_retry = now() + 15;
+                c.busy = false;
+                return;
+            }
+        }
+    }
     let result = (|| -> Result<bool, String> {
         let actual = discover()?;
         phase(Phase::Comparing);
@@ -1277,7 +1451,7 @@ fn execute(d: Desired, apply_authorized: bool) {
         phase(Phase::Verifying);
         verify_network(&d, retained)?;
         phase(Phase::ConfiguringListener);
-        configure_listener(&d, retained)?;
+        configure_services(&d, retained)?;
         Ok(true)
     })();
     let mut c = coordinator().lock().unwrap();
@@ -1378,7 +1552,7 @@ fn cleanup_previous(d: Desired) {
             }
         }
         verify_network(&d, None)?;
-        configure_listener(&d, None)?;
+        configure_services(&d, None)?;
         #[cfg(feature = "acs")]
         crate::acs::retire_previous();
         Ok(())
@@ -1602,6 +1776,59 @@ mod tests {
             .any(|a| a.key == "firewall.fttr_tr069.input" && a.value == ["REJECT"]));
         assert!(plan(&d, &expected(&d)).unwrap().is_empty());
         assert!(!p.iter().any(|a| a.key.contains("forwarding")));
+    }
+
+    #[test]
+    fn management_dns_plan_preserves_unrelated_dhcp_options_and_rejects_conflicts() {
+        let off = desired();
+        let mut on = off.clone();
+        on.dns_redirect = Some(dns_redirect::Config {
+            advertise_dns: true,
+            domains: ["rms.example.invalid".into()].into(),
+        });
+        let mut actual = expected(&off);
+        let dhcp = "dhcp.fttr_tr069";
+        let option_key = "dhcp.fttr_tr069.dhcp_option";
+        let other = "42,192.0.2.2";
+        actual
+            .get_mut(dhcp)
+            .unwrap()
+            .options
+            .get_mut("dhcp_option")
+            .unwrap()
+            .push(other.into());
+        let actions = plan(&on, &actual).unwrap();
+        assert_eq!(
+            actions.iter().find(|a| a.key == option_key).unwrap().value,
+            ["3", "6,192.0.2.1", other]
+        );
+        let mut active = expected(&on);
+        active
+            .get_mut(dhcp)
+            .unwrap()
+            .options
+            .get_mut("dhcp_option")
+            .unwrap()
+            .push(other.into());
+        assert!(plan(&on, &active).unwrap().is_empty());
+        let actions = plan(&off, &active).unwrap();
+        assert_eq!(
+            actions.iter().find(|a| a.key == option_key).unwrap().value,
+            ["3", "6", other]
+        );
+        assert!(actions
+            .iter()
+            .any(|a| a.key == dns_redirect::FIREWALL_ID && a.operation == "delete"));
+
+        actual
+            .get_mut(dhcp)
+            .unwrap()
+            .options
+            .insert("dhcp_option_force".into(), vec!["6,192.0.2.2".into()]);
+        assert!(plan(&on, &actual)
+            .err()
+            .unwrap()
+            .contains("DNS option conflicts"));
     }
     #[test]
     fn isolation_removes_duplicate_zone_membership_and_blocks_forwarding() {

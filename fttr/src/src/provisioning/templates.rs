@@ -179,6 +179,85 @@ fn parse_acs_bridge(all: &[(String, Section)]) -> Result<super::model::AcsBridge
         rules,
     })
 }
+
+fn parse_dns_redirect(
+    all: &[(String, Section)],
+    management: Option<&super::management_network::Desired>,
+) -> Result<Option<super::management_network::dns_redirect::Config>, String> {
+    use super::management_network::dns_redirect::{encode_domain, Config};
+    use fttr_api::uci_defaults::{dns_redirect as defaults, dns_redirect_rule as rule_defaults};
+
+    let mut switches = all.iter().filter(|(_, s)| s.kind == "dns_redirect");
+    let switch = switches.next();
+    if switches.next().is_some() {
+        return Err("only one dns_redirect section allowed".into());
+    }
+    let (mode, advertise_dns) = if let Some((_, s)) = switch {
+        if s.get_nonempty("scope", defaults::SCOPE) != defaults::SCOPE {
+            return Err("dns_redirect scope must be management".into());
+        }
+        if s.get_nonempty("unmatched", defaults::UNMATCHED) != defaults::UNMATCHED {
+            return Err("dns_redirect unmatched must be refuse".into());
+        }
+        (
+            s.get_nonempty("enabled", defaults::ENABLED),
+            parse_bool_flag(
+                s.get("advertise_dns"),
+                defaults::ADVERTISE_DNS,
+                "dns_redirect advertise_dns",
+            )?,
+        )
+    } else {
+        (defaults::ENABLED, defaults::ADVERTISE_DNS)
+    };
+    if !matches!(mode, "auto" | "0" | "1") {
+        return Err("dns_redirect enabled must be auto, 0 or 1".into());
+    }
+    let mut domains = std::collections::BTreeSet::new();
+    for (id, s) in all.iter().filter(|(_, s)| s.kind == "dns_redirect_rule") {
+        let active = parse_bool_flag(
+            s.get("enabled"),
+            rule_defaults::ENABLED,
+            "dns_redirect_rule enabled",
+        )?;
+        if s.get_nonempty("answer", rule_defaults::ANSWER) != rule_defaults::ANSWER {
+            return Err(format!("dns_redirect_rule {id}: answer must be management"));
+        }
+        let raw = s.get("domain");
+        let domain = raw.strip_suffix('.').unwrap_or(raw).to_ascii_lowercase();
+        if encode_domain(&domain).is_none() {
+            return Err(format!("dns_redirect_rule {id}: invalid exact DNS domain"));
+        }
+        if active && !domains.insert(domain) {
+            return Err(format!(
+                "dns_redirect_rule {id}: duplicate enabled DNS domain"
+            ));
+        }
+    }
+    let management = management.filter(|d| d.enabled);
+    let enabled = match mode {
+        "0" => false,
+        "1" => {
+            if management.is_none() {
+                return Err("dns_redirect requires an enabled management network".into());
+            }
+            if domains.is_empty() {
+                return Err("dns_redirect requires at least one enabled dns_redirect_rule".into());
+            }
+            true
+        }
+        _ => {
+            cfg!(feature = "acs")
+                && management.is_some_and(|d| d.acs_enabled)
+                && !domains.is_empty()
+        }
+    };
+    Ok(enabled.then_some(Config {
+        advertise_dns,
+        domains,
+    }))
+}
+
 pub(super) fn openwrt_items(target: &OpenwrtTarget) -> Vec<Item> {
     let mut items = Vec::new();
     for net in &target.networks {
@@ -335,6 +414,8 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 | "mqtt_bridge"
                 | "acs_bridge"
                 | "acs_redirect"
+                | "dns_redirect"
+                | "dns_redirect_rule"
                 | "omci_auth"
                 | "fiberhome"
         ) {
@@ -344,6 +425,8 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             "fiberhome" => &["onu_count", "rx_snapshot"],
             "mqtt_bridge" => &["enabled"],
             "acs_bridge" => &["enabled", "management_gateway"],
+            "dns_redirect" => &["enabled", "scope", "advertise_dns", "unmatched"],
+            "dns_redirect_rule" => &["enabled", "domain", "answer"],
             "acs_redirect" => &[
                 "enabled",
                 "scope",
@@ -702,9 +785,21 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         }
     }
     cfg.omci_auth = config::compile_auth(&all.iter().cloned().collect())?;
-    if let Some((_, s)) = all.iter().find(|(_, s)| s.kind == "management") {
-        let acs = all.iter().find(|(_, s)| s.kind == "acs").map(|(_, s)| s);
-        let mut desired = super::management_network::Desired::parse(s, acs)?;
+    let acs = all.iter().find(|(_, s)| s.kind == "acs").map(|(_, s)| s);
+    let management = all
+        .iter()
+        .find(|(_, s)| s.kind == "management")
+        .map(|(_, s)| super::management_network::Desired::parse(s, acs))
+        .transpose()?;
+    let dns_redirect = parse_dns_redirect(&all, management.as_ref())?;
+    if let Some(mut desired) = management {
+        if dns_redirect.is_some()
+            && desired.acs_enabled
+            && desired.port == super::management_network::dns_redirect::PORT
+        {
+            return Err("ACS port conflicts with the management DNS listener".into());
+        }
+        desired.dns_redirect = dns_redirect;
         desired.management_gateway = cfg!(feature = "acs-bridge")
             && cfg.acs_bridge.enabled
             && cfg.acs_bridge.management_gateway;
@@ -1035,6 +1130,39 @@ mod tests {
         );
         assert!(super::compile(&disabled).is_ok());
         assert!(super::compile("config acs 'acs'\n option enabled '0'\n").is_ok());
+    }
+
+    #[test]
+    fn management_dns_defaults_to_acs_and_honors_explicit_overrides() {
+        let base =
+            "config management 'management'\n option address '192.0.2.1/24'\n list vlan '46'\n";
+        let rule = "config dns_redirect_rule 'rms'\n option domain 'Rms.Example.Invalid.'\n";
+        let acs_off = "config acs 'acs'\n option enabled '0'\n";
+        let dns = |text: &str| {
+            super::compile(text)
+                .unwrap()
+                .management_network
+                .unwrap()
+                .dns_redirect
+        };
+        let factory = include_str!("../../../files/fttr.config");
+        assert!(dns(factory).is_none());
+        for text in [format!("{base}{rule}"), format!("{factory}{rule}")] {
+            assert_eq!(dns(&text).is_some(), cfg!(feature = "acs"));
+        }
+        assert!(dns(&format!("{base}{rule}{acs_off}")).is_none());
+
+        let switch = "config dns_redirect 'management_dns'\n";
+        assert!(dns(&format!("{base}{rule}{switch} option enabled '0'\n")).is_none());
+        let explicit = format!("{switch} option enabled '1'\n option advertise_dns '0'\n");
+        let forced = dns(&format!("{base}{rule}{acs_off}{explicit}")).unwrap();
+        assert!(!forced.advertise_dns);
+        assert_eq!(
+            forced.domains.into_iter().collect::<Vec<_>>(),
+            ["rms.example.invalid"]
+        );
+        assert!(super::compile(&format!("{base}{explicit}")).is_err());
+        assert!(super::compile(&format!("{rule}{explicit}")).is_err());
     }
 
     #[test]

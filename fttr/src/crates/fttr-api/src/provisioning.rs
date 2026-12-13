@@ -579,6 +579,16 @@ pub struct NetworkConfig {
     pub port: u16,
     pub path: String,
     pub dhcp_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub dns_redirect: Option<ManagementDnsRedirect>,
+}
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct ManagementDnsRedirect {
+    pub enabled: bool,
+    pub advertise_dns: bool,
+    pub rule_count: u32,
 }
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]

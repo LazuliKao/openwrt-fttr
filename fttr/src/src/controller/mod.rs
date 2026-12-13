@@ -20,7 +20,6 @@ pub(crate) mod onu_reboot;
 pub(crate) mod optical_owner;
 pub(crate) mod pon_mac;
 pub mod profile;
-#[cfg(any(feature = "mqtt-bridge", feature = "acs-bridge"))]
 pub(crate) mod redirect_net;
 pub(crate) mod service;
 pub(crate) mod telemetry;

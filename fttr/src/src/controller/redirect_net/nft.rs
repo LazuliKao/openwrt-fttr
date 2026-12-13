@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[cfg(any(feature = "mqtt-bridge", feature = "acs-bridge"))]
 pub(crate) fn format_mac(mac: [u8; 6]) -> String {
     format!(
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -8,6 +9,7 @@ pub(crate) fn format_mac(mac: [u8; 6]) -> String {
     )
 }
 
+#[cfg(any(feature = "mqtt-bridge", feature = "acs-bridge"))]
 pub(crate) fn valid_interface(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 15
@@ -29,6 +31,7 @@ pub(crate) fn render_delete_script(bridge_table: Option<&str>, ip_table: &str) -
     out
 }
 
+#[cfg(any(feature = "mqtt-bridge", feature = "acs-bridge"))]
 pub(crate) fn render_prerouting_script(
     bridge_table: Option<&str>,
     ip_table: &str,

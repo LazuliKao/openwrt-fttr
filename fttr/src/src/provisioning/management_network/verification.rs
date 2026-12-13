@@ -76,6 +76,26 @@ pub(super) fn verify_firewall(
                     })
             })
     };
+    let allowed_dns = |rule: &Value, proto| {
+        allowed(rule, dns_redirect::FIREWALL_NAME, proto, dns_redirect::PORT)
+            && rule["expr"].as_array().is_some_and(|expr| {
+                expr.iter().any(|e| {
+                    e["match"]["left"]["meta"]["key"] == "mark"
+                        && e["match"]["op"] == "=="
+                        && e["match"]["right"] == dns_redirect::MARK
+                })
+            })
+    };
+    if d.dns().is_some()
+        && ["udp", "tcp"]
+            .iter()
+            .any(|proto| !input.iter().any(|r| allowed_dns(r, proto)))
+    {
+        return Err(
+            "management DNS exceptions are missing or have the wrong mark/protocol/port/family"
+                .into(),
+        );
+    }
     if (d.acs_enabled
         && !input
             .iter()
@@ -94,6 +114,7 @@ pub(super) fn verify_firewall(
             .is_some_and(|expr| expr.iter().any(|e| e.get("accept").is_some()))
             && !((d.acs_enabled && allowed(r, "FTTR management ACS", "tcp", d.port))
                 || (d.dhcp && allowed(r, "FTTR management DHCP", "udp", 67))
+                || (d.dns().is_some() && (allowed_dns(r, "tcp") || allowed_dns(r, "udp")))
                 || (d.enabled && allowed_icmp(r))
                 || previous.is_some_and(|p| {
                     p.acs_enabled && allowed(r, "FTTR previous management ACS", "tcp", p.port)
@@ -181,13 +202,30 @@ pub(super) fn verify_dhcp(d: &Desired, interface: &str) -> Result<(), String> {
         };
         if std::fs::metadata(path).is_ok_and(|m| m.len() <= 1024 * 1024) {
             if let Ok(text) = std::fs::read_to_string(path) {
-                if dhcp_range_matches(d, interface, &text) {
+                if dhcp_range_matches(d, interface, &text)
+                    && (!d.advertise_dns() || dhcp_dns_matches(d, interface, &text))
+                {
                     return Ok(());
                 }
             }
         }
     }
-    Err("the running DHCP service does not contain the desired management pool".into())
+    Err(
+        "the running DHCP service does not contain the desired management pool or DNS option"
+            .into(),
+    )
+}
+
+fn dhcp_dns_matches(d: &Desired, interface: &str, text: &str) -> bool {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("dhcp-option="))
+        .filter_map(|option| option.split_once(','))
+        .filter(|(tag, _)| *tag == interface || tag.strip_prefix("tag:") == Some(interface))
+        .any(|(_, option)| {
+            option.split_once(',').is_some_and(|(code, value)| {
+                matches!(code, "6" | "option:dns-server") && value == d.address
+            })
+        })
 }
 
 pub(super) fn verify_bridge(d: &Desired, previous: Option<&Desired>) -> Result<(), String> {
@@ -283,7 +321,7 @@ pub(super) fn verify_network(d: &Desired, previous: Option<&Desired>) -> Result<
         {
             return Err("previous management path was not retained".into());
         }
-        verify_dhcp(p, "fttr_tr069_previous")?;
+        verify_dhcp(&d.previous_network(p), "fttr_tr069_previous")?;
     }
     Ok(())
 }

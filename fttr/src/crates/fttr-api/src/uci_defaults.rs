@@ -117,6 +117,16 @@ defaults! {
         DHCP_LIMIT: u32 = 100; install,
         DHCP_LEASETIME: &str = "12h"; install,
     }
+    dns_redirect("management_dns") {
+        ENABLED: &str = "auto"; install,
+        SCOPE: &str = "management"; install,
+        ADVERTISE_DNS: bool = true; install,
+        UNMATCHED: &str = "refuse"; install,
+    }
+    dns_redirect_rule {
+        ENABLED: bool = true,
+        ANSWER: &str = "management",
+    }
     template("home") { NAME: &str = "Home"; install, }
     group("home_group") {
         NAME: &str = super::template::NAME; install,
