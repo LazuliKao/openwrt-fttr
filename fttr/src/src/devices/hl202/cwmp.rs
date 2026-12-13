@@ -21,13 +21,15 @@ pub const CONTRACT: Contract = Contract {
         ..cu::BASE.wan
     },
     wlan: WlanContract {
-        radio_slots: Some([[1, 2, 3, 4], [5, 6, 7, 8]]),
+        radio_slots: TR098_SLOTS,
         wpa2_beacon: "WPA2",
         wpa_wpa2_beacon: "WPA/WPA2",
         nat_writable_exception: true,
         passphrase_fallback: true,
         radio_enabled: "RadioEnabled",
         advertisement: "BeaconAdvertisementEnabled",
+        open_authentication: "None",
+        reserved_instances: &[],
     },
     ..cu::BASE
 };

@@ -165,6 +165,9 @@ defaults! {
         CONNECTION_REQUEST_PATH: Option<&str> = None,
         MANAGE_PERIODIC_INFORM: bool = true,
         WIFI_CLEANUP: &str = "disable",
+        // 0 keeps WLAN instances the contract reserves for vendor features out
+        // of the cleanup policy; 1 lets delete/disable reach them as well.
+        WIFI_CLEANUP_RESERVED: bool = false,
     }
     wifi { RADIO: Option<&str> = None; form(wifi_2g::RADIO), }
     network { VLAN: Option<u32> = None; form(0u32), PRIORITY: u32 = 0, }

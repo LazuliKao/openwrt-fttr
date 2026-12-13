@@ -1,6 +1,7 @@
 //! ZTE vendor dispatch. Model-specific behavior belongs in its model module.
 pub mod f650a;
 pub mod g1612;
+pub mod g7615av5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -33,11 +34,16 @@ pub fn profile(vendor: &str, equipment: Option<&str>, serial: Option<&str>) -> O
 
 pub fn matches_cwmp(optical_sn: &str, product_class: &str, serial: &str) -> bool {
     let is_zte_sn = optical_sn.starts_with("9866") || optical_sn.starts_with("ZTEG");
-    let is_zte_product = product_class.contains("G1612") || product_class.contains("ZXHN");
+    let is_zte_product = product_class.contains("G1612")
+        || product_class.contains("ZXHN")
+        || product_class.contains("G7615");
     if !is_zte_sn && !is_zte_product {
         return false;
     }
 
+    if product_class.contains("G7615") {
+        return g7615av5::matches_cwmp(optical_sn, product_class, serial);
+    }
     g1612::matches_cwmp(optical_sn, product_class, serial)
 }
 

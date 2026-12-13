@@ -28,8 +28,8 @@ pub(super) enum Outcome {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
     scheme: String,
-    address: SocketAddr,
-    suffix: String,
+    pub(super) address: SocketAddr,
+    pub(super) suffix: String,
 }
 
 impl Target {

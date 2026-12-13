@@ -36,6 +36,7 @@ mod tests {
             resolved_contract: None,
             connection_request: Default::default(),
             wifi_cleanup: "delete".into(),
+            wifi_cleanup_reserved: false,
             wifi_preserve: BTreeSet::new(),
             items: vec![Item {
                 wlan_intent: None,
@@ -141,6 +142,21 @@ mod tests {
         let calls = RPC.with(|r| r.borrow().1.len());
         assert!(r.tick(&d, true, true, false, false));
         RPC.with(|r| assert_eq!(r.borrow().1.len(), calls));
+    }
+    #[cfg(feature = "device-zte")]
+    #[test]
+    fn contract_reserved_instances_join_the_preserve_list() {
+        let mut d = device();
+        d.provisioning_adapter = "zte-g7615av5-cm".into();
+        let r = Reconciler::new(&d, Registry::default(), true);
+        assert!(r.preserve.contains(&2));
+        assert!(r.preserve.contains(&4));
+        assert!(!r.preserve.contains(&1));
+        // The switch is the explicit opt-out: cleanup may then reach them.
+        d.wifi_cleanup_reserved = true;
+        let r = Reconciler::new(&d, Registry::default(), true);
+        assert!(!r.preserve.contains(&2));
+        assert!(!r.preserve.contains(&4));
     }
     #[test]
     fn preserve_policy_removes_owned_only_and_keep_list_wins() {
@@ -368,6 +384,16 @@ impl Reconciler {
             .filter(|i| i.kind == ItemKind::Ssid)
             .flat_map(|i| i.parameters.iter().filter_map(|p| instance(&p.name)))
             .collect();
+        let mut preserve = d.wifi_preserve.clone();
+        if !d.wifi_cleanup_reserved {
+            let contract_id = d
+                .resolved_contract
+                .as_deref()
+                .unwrap_or(&d.provisioning_adapter);
+            if let Ok(contract) = crate::cwmp::registry::lookup(contract_id) {
+                preserve.extend(contract.wlan.reserved_instances.iter().copied());
+            }
+        }
         let skip = desired.is_empty()
             && (!cleanup || (d.wifi_cleanup == "preserve" && registry.owned.is_empty()));
         Self {
@@ -385,7 +411,7 @@ impl Reconciler {
             current: None,
             cleanup,
             policy: d.wifi_cleanup.clone(),
-            preserve: d.wifi_preserve.clone(),
+            preserve,
             prepared: skip,
             additions: 0,
             reused: false,

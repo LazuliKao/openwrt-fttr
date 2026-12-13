@@ -82,14 +82,20 @@ pub struct WanContract {
     pub binding: Option<Field>,
     pub cloud_cpe: Option<Field>,
 }
+/// TR-069 boolean values are spelled differently by firmware ("1", "true",
+/// "TRUE"); compare them semantically everywhere a switch is interpreted.
+pub fn boolean_value(value: &str) -> Option<bool> {
+    match value.trim() {
+        v if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") => Some(true),
+        v if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
 impl WanContract {
     pub fn tagged(self, mut value: impl FnMut(&str) -> Option<String>) -> Option<bool> {
         if let Some(field) = self.enabled {
-            match value(field.name)?.as_str() {
-                "1" | "true" => Some(true),
-                "0" | "false" => Some(false),
-                _ => None,
-            }
+            boolean_value(&value(field.name)?)
         } else {
             value(self.vlan.name)?.parse::<u32>().ok().map(|v| v != 0)
         }
@@ -113,7 +119,10 @@ impl WanContract {
 /// TR-181 naming for the radio and advertisement switches.
 #[derive(Clone, Copy, Debug)]
 pub struct WlanContract {
-    pub radio_slots: Option<[[u32; 4]; 2]>,
+    /// WLANConfiguration instance per band and SSID slot. `None` marks a slot
+    /// this firmware does not expose, so a template cannot silently reuse
+    /// another SSID's instance (e.g. a mesh guide or vendor quick-link SSID).
+    pub radio_slots: Option<[[Option<u32>; 4]; 2]>,
     pub wpa2_beacon: &'static str,
     pub wpa_wpa2_beacon: &'static str,
     pub nat_writable_exception: bool,
@@ -122,16 +131,30 @@ pub struct WlanContract {
     pub radio_enabled: &'static str,
     /// SSID advertisement switch, written only when the intent sets broadcast.
     pub advertisement: &'static str,
+    /// `BasicAuthenticationMode` written for an open SSID; firmwares spell it
+    /// `None` or `OpenSystem`.
+    pub open_authentication: &'static str,
+    /// WLANConfiguration instances this firmware reserves for its own features
+    /// (mesh onboarding, quick-link). Provisioning never writes or disables them.
+    pub reserved_instances: &'static [u32],
 }
+/// The layout every FTTR contract verified before per-model slots existed:
+/// four SSIDs on 2.4 GHz (instances 1..4) and four on 5 GHz (instances 5..8).
+pub const TR098_SLOTS: Option<[[Option<u32>; 4]; 2]> = Some([
+    [Some(1), Some(2), Some(3), Some(4)],
+    [Some(5), Some(6), Some(7), Some(8)],
+]);
 /// TR-098 names used by every contract verified before per-model names existed.
 pub const TR098_WLAN: WlanContract = WlanContract {
-    radio_slots: None,
+    radio_slots: TR098_SLOTS,
     wpa2_beacon: "11i",
     wpa_wpa2_beacon: "WPAand11i",
     nat_writable_exception: false,
     passphrase_fallback: false,
     radio_enabled: "RadioEnabled",
     advertisement: "BeaconAdvertisementEnabled",
+    open_authentication: "None",
+    reserved_instances: &[],
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -215,10 +238,9 @@ pub const fn ignore_wlan(mut field: Field, instances: &'static [u32]) -> Field {
 
 pub fn equivalent_field(field: Field, desired: &str, observed: &str) -> bool {
     match field.readback {
-        ReadbackRule::Boolean => matches!(
-            (desired, observed),
-            ("1" | "true", "1" | "true") | ("0" | "false", "0" | "false")
-        ),
+        ReadbackRule::Boolean => {
+            boolean_value(desired).is_some() && boolean_value(desired) == boolean_value(observed)
+        }
         ReadbackRule::ServiceSet => {
             super::codec::service_tokens(desired)
                 .map(str::to_ascii_uppercase)

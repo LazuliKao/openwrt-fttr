@@ -1005,6 +1005,7 @@ mod tests {
             connection_request: ConnectionRequest::default(),
             items: Vec::new(),
             wifi_cleanup: String::new(),
+            wifi_cleanup_reserved: false,
             wifi_preserve: std::collections::BTreeSet::new(),
         };
         let _ = &mut device;
@@ -1579,6 +1580,7 @@ mod tests {
             connection_request: ConnectionRequest::default(),
             items: Vec::new(),
             wifi_cleanup: String::new(),
+            wifi_cleanup_reserved: false,
             wifi_preserve: std::collections::BTreeSet::new(),
         }
     }

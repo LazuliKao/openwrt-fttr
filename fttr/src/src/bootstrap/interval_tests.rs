@@ -17,6 +17,7 @@ fn connection_request_toggle_rechecks_verified_settings_when_only_flag_changes()
                 openwrt: Default::default(),
                 items: Vec::new(),
                 wifi_cleanup: "preserve".into(),
+                wifi_cleanup_reserved: false,
                 wifi_preserve: Default::default(),
             };
             device.connection_request.enabled = enabled;

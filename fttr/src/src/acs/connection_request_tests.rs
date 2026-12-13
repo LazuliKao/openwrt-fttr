@@ -453,7 +453,8 @@ fn manual_path_overrides_the_reported_url_suffix() {
     let fixture = fixture("http://127.0.0.1:7547/reported/tr69");
     let mut credentials = credentials();
     credentials.path = "/forced/cr".into();
-    let device = fixture.0.state.lock().unwrap().devices.get(DEVICE).unwrap();
+    let state = fixture.0.state.lock().unwrap();
+    let device = state.devices.get(DEVICE).unwrap();
     let target = super::connection_request_proof::target(device, &credentials).unwrap();
 
     assert_eq!(target.suffix, "/forced/cr");

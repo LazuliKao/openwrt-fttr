@@ -41,11 +41,9 @@ pub(crate) fn matches_cwmp_identity(optical_sn: &str, product_class: &str, seria
     if cwmp::vendor::ct::matches_identity(optical_sn, product_class, serial) {
         return true;
     }
-    // Generic fallback: vendors commonly embed the optical serial in the CWMP
-    // serial; a unique containment match binds the pending device to it.
-    if optical_sn.len() >= 8 && serial.contains(optical_sn) {
-        return true;
-    }
+    // Identity stays model-scoped: a bare serial-substring match would bind a
+    // device whose ProductClass belongs to another model. Vendors that embed
+    // the optical SN in the CWMP serial declare it in their model rule.
     let _ = (optical_sn, product_class, serial);
     false
 }
@@ -906,8 +904,8 @@ mod tests {
             "CLASS",
             "SERIAL"
         ));
-        // Generic fallback for unrecognized vendors: the CWMP serial embeds
-        // the optical serial, so a pending device binds to its Inform.
+        // The G7615AV5 rule owns this identity: its serial embeds the optical
+        // SN, and a wrong ProductClass never binds.
         assert!(matches_cwmp_identity(
             "ZTEGD969E937",
             "G7615AV5",
@@ -924,6 +922,11 @@ mod tests {
             "G7615AV5",
             "OTHER968E937"
         ));
+        assert!(!matches_cwmp_identity(
+            "ZTEGD969E937",
+            "OTHER-DEVICE",
+            "ZTEGD969E937"
+        ));
     }
 
     #[cfg(feature = "device-umzq")]
@@ -936,10 +939,10 @@ mod tests {
         assert!(matches_cwmp_identity(sn, "UNP720Z", "UMZQ00000002"));
         assert!(matches_cwmp_identity("OTHER-SN", "UNP720Z", "ANOTHER-SN"));
         assert!(matches_cwmp_adapter("umzq", sn, "UNP720Z", "anything"));
-        // A different model is not this device under the umzq rule, but the
-        // generic containment fallback still binds same-serial records.
+        // A different model is not this device under the umzq rule, and identity
+        // stays model-scoped rather than binding on the serial alone.
         assert!(!matches_cwmp_adapter("umzq", sn, "OTHER-DEVICE", sn));
-        assert!(matches_cwmp_identity(sn, "OTHER-DEVICE", sn));
+        assert!(!matches_cwmp_identity(sn, "OTHER-DEVICE", sn));
         // The generic bridge and the other families keep their original rules.
         assert!(!matches_cwmp_adapter("generic", sn, "UNP720Z", sn));
         assert!(!matches_cwmp_adapter("hl202", sn, "UNP720Z", sn));

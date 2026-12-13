@@ -313,6 +313,11 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                     .ok_or("invalid wifi_preserve instance")
             })
             .collect::<Result<BTreeSet<_>, _>>()?;
+        let wifi_cleanup_reserved = boolean(
+            s.get("wifi_cleanup_reserved"),
+            device::WIFI_CLEANUP_RESERVED,
+        )
+        .map_err(|error| format!("{id}: wifi_cleanup_reserved: {error}"))?;
         let use_defaults = boolean(
             s.get("connection_request_defaults"),
             device::CONNECTION_REQUEST_DEFAULTS
@@ -379,6 +384,7 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             connection_request,
             items: Vec::new(),
             wifi_cleanup: wifi_cleanup.into(),
+            wifi_cleanup_reserved,
             wifi_preserve,
         });
     }

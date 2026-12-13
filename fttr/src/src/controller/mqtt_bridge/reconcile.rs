@@ -1091,6 +1091,7 @@ mod tests {
             connection_request: Default::default(),
             items: Vec::new(),
             wifi_cleanup: String::new(),
+            wifi_cleanup_reserved: false,
             wifi_preserve: BTreeSet::new(),
         }];
 

@@ -461,6 +461,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "openwrt_omci_managed",
                 "group",
                 "wifi_cleanup",
+                "wifi_cleanup_reserved",
                 "connection_request",
                 "connection_request_defaults",
                 "connection_request_port",
@@ -599,6 +600,9 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         if s.kind == "device" && !matches!(s.get("openwrt_omci_managed"), "" | "0" | "1") {
             return Err(format!("{id}: openwrt_omci_managed must be 0 or 1"));
         }
+        if s.kind == "device" && !matches!(s.get("wifi_cleanup_reserved"), "" | "0" | "1") {
+            return Err(format!("{id}: wifi_cleanup_reserved must be 0 or 1"));
+        }
     }
     for (template, _) in all.iter().filter(|(_, s)| s.kind == "template") {
         let mut bound = BTreeSet::new();
@@ -632,6 +636,17 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             dev.options.insert(
                 "wifi_cleanup".into(),
                 vec![fttr_api::uci_defaults::device::WIFI_CLEANUP.into()],
+            );
+        }
+        if dev.get("wifi_cleanup_reserved").is_empty() {
+            dev.options.insert(
+                "wifi_cleanup_reserved".into(),
+                vec![if fttr_api::uci_defaults::device::WIFI_CLEANUP_RESERVED {
+                    "1"
+                } else {
+                    "0"
+                }
+                .into()],
             );
         }
         dev.options.insert(
@@ -947,6 +962,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 &device.cwmp_id,
                 &device.provisioning_adapter,
                 &device.wifi_cleanup,
+                &device.wifi_cleanup_reserved,
                 &device.wifi_preserve,
                 &device.openwrt,
                 &device.items,
@@ -1875,6 +1891,28 @@ mod tests {
             assert_eq!(compile(&text).unwrap().devices[0].wifi_cleanup, policy);
         }
         assert!(compile(&format!("{base}\n option wifi_cleanup 'remove-everything'")).is_err());
+    }
+    #[test]
+    #[cfg_attr(
+        not(all(feature = "device-hl202", feature = "acs")),
+        ignore = "requires HL202 ACS adapter"
+    )]
+    fn reserved_wlan_cleanup_defaults_off_and_accepts_an_explicit_switch() {
+        let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT12345678'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hl202-cu'\n option group 'g'";
+        assert!(!compile(base).unwrap().devices[0].wifi_cleanup_reserved);
+        assert!(
+            compile(&format!("{base}\n option wifi_cleanup_reserved '1'"))
+                .unwrap()
+                .devices[0]
+                .wifi_cleanup_reserved
+        );
+        assert!(
+            !compile(&format!("{base}\n option wifi_cleanup_reserved '0'"))
+                .unwrap()
+                .devices[0]
+                .wifi_cleanup_reserved
+        );
+        assert!(compile(&format!("{base}\n option wifi_cleanup_reserved 'yes'")).is_err());
     }
     #[test]
     #[cfg_attr(

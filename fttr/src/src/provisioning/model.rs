@@ -163,6 +163,8 @@ pub struct Device {
     pub connection_request: ConnectionRequest,
     pub items: Vec<Item>,
     pub wifi_cleanup: String,
+    /// Include the contract's vendor-reserved WLAN instances in cleanup.
+    pub wifi_cleanup_reserved: bool,
     pub wifi_preserve: BTreeSet<u32>,
 }
 
@@ -493,6 +495,7 @@ mod backend_tests {
             connection_request: ConnectionRequest::default(),
             items: vec![],
             wifi_cleanup: "preserve".into(),
+            wifi_cleanup_reserved: false,
             wifi_preserve: BTreeSet::new(),
         };
         assert_eq!(device.backend(), "command");

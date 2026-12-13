@@ -9,6 +9,7 @@ pub const HWTC: &str = "hwtc-hw";
 pub const HWTC_V152: &str = "hwtc-v152-hw";
 pub const HWTC_K155: &str = "hwtc-k155-hw";
 pub const ZTE_G1612: &str = "zte-g1612-ct";
+pub const ZTE_G7615AV5: &str = "zte-g7615av5-cm";
 pub const UNP720Z: &str = "unp720z-cm";
 
 pub fn available() -> Vec<&'static str> {
@@ -20,7 +21,7 @@ pub fn available() -> Vec<&'static str> {
         ids.extend([HWTC, HWTC_V152, HWTC_K155]);
     }
     if cfg!(feature = "device-zte") {
-        ids.push(ZTE_G1612);
+        ids.extend([ZTE_G1612, ZTE_G7615AV5]);
     }
     if cfg!(feature = "device-umzq") {
         ids.push(UNP720Z);

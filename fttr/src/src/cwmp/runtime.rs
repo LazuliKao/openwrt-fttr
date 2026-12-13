@@ -181,10 +181,11 @@ impl Discovery {
                         .wlan
                         .radio_slots
                         .ok_or("radio instance mapping is unverified")?;
-                    (
-                        "WLANConfiguration",
-                        slots[if *radio == 2 { 0 } else { 1 }][(*slot - 1) as usize],
-                    )
+                    let instance = slots[if *radio == 2 { 0 } else { 1 }][(*slot - 1) as usize]
+                        .ok_or_else(|| {
+                            format!("SSID slot {slot} on the {radio} GHz radio is not available on this firmware")
+                        })?;
+                    ("WLANConfiguration", instance)
                 }
                 EndpointRef::Lan(n) => ("LANEthernetInterfaceConfig", *n),
                 _ => return Err("logical endpoint mapping is unverified".into()),

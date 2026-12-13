@@ -13,6 +13,8 @@ pub fn available() -> Vec<&'static Contract> {
         &crate::devices::hwtc::cwmp::K155_CONTRACT,
         #[cfg(feature = "device-zte")]
         &crate::devices::zte::g1612::cwmp::CONTRACT,
+        #[cfg(feature = "device-zte")]
+        &crate::devices::zte::g7615av5::cwmp::CONTRACT,
         #[cfg(feature = "device-umzq")]
         &crate::devices::umzq::unp720z::cwmp::CONTRACT,
     ];

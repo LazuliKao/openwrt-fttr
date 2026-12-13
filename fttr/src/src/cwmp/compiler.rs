@@ -77,7 +77,7 @@ pub fn compile_wlan(
                 );
                 add(
                     "BasicAuthenticationMode",
-                    "None".into(),
+                    contract.wlan.open_authentication.into(),
                     ParameterKind::String,
                     false,
                 );

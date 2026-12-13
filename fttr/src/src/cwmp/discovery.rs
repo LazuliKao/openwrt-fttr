@@ -43,6 +43,12 @@ pub fn specialization(optical_vendor: &str, product_class: &str) -> Option<&'sta
     }
     #[cfg(feature = "device-zte")]
     if (optical_vendor == "9866" || optical_vendor == "ZTEG" || optical_vendor == "ZTE")
+        && product_class.contains("G7615")
+    {
+        return Some(&crate::devices::zte::g7615av5::cwmp::CONTRACT);
+    }
+    #[cfg(feature = "device-zte")]
+    if (optical_vendor == "9866" || optical_vendor == "ZTEG" || optical_vendor == "ZTE")
         && (product_class == "ZXHN G1612" || product_class == "G1612")
     {
         return Some(&crate::devices::zte::g1612::cwmp::CONTRACT);
@@ -152,5 +158,23 @@ mod tests {
             "hwtc-k155-hw"
         );
         assert!(specialization("HWTC", "other").is_none());
+    }
+    #[cfg(feature = "device-zte")]
+    #[test]
+    fn zte_identity_has_explicit_specialization() {
+        assert_eq!(
+            specialization("ZTEG", "G7615AV5").unwrap().id,
+            "zte-g7615av5-cm"
+        );
+        assert_eq!(
+            specialization("ZTE", "G7615AV5").unwrap().id,
+            "zte-g7615av5-cm"
+        );
+        assert_eq!(
+            specialization("ZTEG", "ZXHN G1612").unwrap().id,
+            "zte-g1612-ct"
+        );
+        assert!(specialization("ZTEG", "G7616").is_none());
+        assert!(specialization("HWTC", "G7615AV5").is_none());
     }
 }

@@ -1237,6 +1237,7 @@ mod tests {
                 connection_request: Default::default(),
                 items: vec![item],
                 wifi_cleanup: "preserve".into(),
+                wifi_cleanup_reserved: false,
                 wifi_preserve: BTreeSet::new(),
             },
             "rev".into(),

@@ -5,7 +5,7 @@ pub const CONTRACT: Contract = Contract {
     id: fttr_core::cwmp_ids::HWTC,
     writes_verified: true,
     wlan: WlanContract {
-        radio_slots: Some([[1, 2, 3, 4], [5, 6, 7, 8]]),
+        radio_slots: TR098_SLOTS,
         ..hw::BASE.wlan
     },
     capability_groups: Capabilities {
@@ -53,13 +53,15 @@ pub const K155_CONTRACT: Contract = Contract {
     id: fttr_core::cwmp_ids::HWTC_K155,
     writes_verified: true,
     wlan: WlanContract {
-        radio_slots: Some([[1, 2, 3, 4], [5, 6, 7, 8]]),
+        radio_slots: TR098_SLOTS,
         wpa2_beacon: "11i",
         wpa_wpa2_beacon: "WPAand11i",
         nat_writable_exception: false,
         passphrase_fallback: false,
         radio_enabled: "RadioEnabled",
         advertisement: "BeaconAdvertisementEnabled",
+        open_authentication: "None",
+        reserved_instances: &[],
     },
     capability_groups: Capabilities {
         wan: Support::Supported,
