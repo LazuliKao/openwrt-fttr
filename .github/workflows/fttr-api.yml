@@ -8,7 +8,7 @@ on:
     inputs:
       frontend_ref:
         description: LuCI frontend revision
-        default: '9a703d8bdf667c2e10fa298aeacf20d9f2bd0305'
+        default: '68f8a21ca9647d293bcc8d99508e0b1c6153e9ea'
         required: true
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: LazuliKao/luci-app-fttr
-          ref: ${{ inputs.frontend_ref || vars.FTTR_FRONTEND_REF || '9a703d8bdf667c2e10fa298aeacf20d9f2bd0305' }}
+          ref: ${{ inputs.frontend_ref || vars.FTTR_FRONTEND_REF || '68f8a21ca9647d293bcc8d99508e0b1c6153e9ea' }}
           path: luci-app-fttr
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

@@ -805,12 +805,10 @@ fn validate_connect_packet(
     pos += 4; // level + flags + keep_alive(2)
     let client_id = read_mqtt_str(body, &mut pos)?;
     if !matches!(admission, PeerAdmission::LocalProbe) {
-        // MQTT 3.1.1 §3.1.2.4: disallow persistent sessions on LAN peers so
+        // Note: LAN peers (e.g. stock HL202 firmware) may send clean_session=0.
+        // We accept it here and force clean_session=1 when forwarding to rumqttd so
         // arbitrary client_ids cannot fill rumqttd's Graveyard (OOM) or resume
         // another sub-ONU's subscriptions.
-        if (flags & 0x02) == 0 {
-            return Err("disallowed persistent LAN MQTT session (clean_session=0)");
-        }
         if client_id.len() > MAX_LAN_CLIENT_ID_BYTES {
             return Err("oversized LAN MQTT client_id");
         }
@@ -846,11 +844,34 @@ fn next_onboarding_client_id(bound_mac: &str) -> String {
     format!("fttr-ob-{bound_mac}-{seq}")
 }
 
-fn rewrite_connect_client_id(
+fn encode_mqtt_frame(byte1: u8, body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if body.len() > MAX_CONTROL_PACKET_BYTES || body.len() > MAX_REMAINING_BYTES {
+        return Err("oversized MQTT control packet");
+    }
+    let mut out = Vec::with_capacity(1 + 4 + body.len());
+    out.push(byte1);
+    let mut rem = body.len();
+    loop {
+        let mut byte = (rem % 128) as u8;
+        rem /= 128;
+        if rem > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if rem == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn rewrite_connect_frame(
     frame: &[u8],
     fixed_header_len: usize,
-    new_client_id: &str,
-) -> Result<Vec<u8>, &'static str> {
+    new_client_id: Option<&str>,
+    force_clean_session: bool,
+) -> Result<Option<Vec<u8>>, &'static str> {
     if fixed_header_len == 0 || frame.len() < fixed_header_len {
         return Err("malformed CONNECT frame");
     }
@@ -860,6 +881,17 @@ fn rewrite_connect_client_id(
     if body.len().saturating_sub(pos) < 4 {
         return Err("truncated CONNECT variable header");
     }
+    let flags_pos = pos + 1;
+    let needs_clean_session = force_clean_session && (body[flags_pos] & 0x02) == 0;
+    let Some(new_client_id) = new_client_id else {
+        if !needs_clean_session {
+            return Ok(None);
+        }
+        let mut out = frame.to_vec();
+        out[fixed_header_len + flags_pos] |= 0x02;
+        return Ok(Some(out));
+    };
+
     pos += 4;
     let cid_start = pos;
     let _old_cid = read_mqtt_str(body, &mut pos)?;
@@ -872,33 +904,41 @@ fn rewrite_connect_client_id(
         return Err("oversized CONNECT");
     }
 
-    let mut out = Vec::with_capacity(1 + 4 + new_body_len);
-    out.push(frame[0]);
-    let mut rem = new_body_len;
-    loop {
-        let mut byte = (rem % 128) as u8;
-        rem /= 128;
-        if rem > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if rem == 0 {
-            break;
-        }
+    let mut new_body = Vec::with_capacity(new_body_len);
+    new_body.extend_from_slice(&body[..cid_start]);
+    if needs_clean_session {
+        new_body[flags_pos] |= 0x02;
     }
-    out.extend_from_slice(&body[..cid_start]);
-    out.extend_from_slice(&new_cid_len.to_be_bytes());
-    out.extend_from_slice(new_client_id.as_bytes());
-    out.extend_from_slice(&body[cid_end..]);
-    Ok(out)
+    new_body.extend_from_slice(&new_cid_len.to_be_bytes());
+    new_body.extend_from_slice(new_client_id.as_bytes());
+    new_body.extend_from_slice(&body[cid_end..]);
+    encode_mqtt_frame(frame[0], &new_body).map(Some)
 }
 
-fn validate_subscribe_packet(body: &[u8], admission: &PeerAdmission) -> Result<(), &'static str> {
+#[cfg(test)]
+fn rewrite_connect_client_id(
+    frame: &[u8],
+    fixed_header_len: usize,
+    new_client_id: &str,
+) -> Result<Vec<u8>, &'static str> {
+    Ok(
+        rewrite_connect_frame(frame, fixed_header_len, Some(new_client_id), false)?
+            .unwrap_or_else(|| frame.to_vec()),
+    )
+}
+
+fn sanitize_subscribe_packet(
+    body: &[u8],
+    admission: &PeerAdmission,
+) -> Result<Option<Vec<u8>>, &'static str> {
     if body.len() < 2 {
         return Err("truncated SUBSCRIBE packet identifier");
     }
     let mut pos = 2;
-    let mut count = 0usize;
+    let mut filters = Vec::new();
+    let mut has_allowed = false;
+    let mut has_cmd_all = false;
+    let mut has_other_disallowed = false;
     while pos < body.len() {
         let filter = read_mqtt_str(body, &mut pos)?;
         if pos >= body.len() {
@@ -909,15 +949,46 @@ fn validate_subscribe_packet(body: &[u8], admission: &PeerAdmission) -> Result<(
             return Err("invalid SUBSCRIBE QoS");
         }
         pos += 1;
-        if !lan_subscribe_allowed(filter, admission) {
-            return Err("disallowed LAN MQTT subscription topic");
+        if lan_subscribe_allowed(filter, admission) {
+            has_allowed = true;
+        } else if filter == "/fttr/subdev/cmd/all" {
+            has_cmd_all = true;
+        } else {
+            has_other_disallowed = true;
         }
-        count += 1;
+        filters.push((filter, qos));
     }
-    if count == 0 {
+    if filters.is_empty() {
         return Err("empty SUBSCRIBE payload");
     }
-    Ok(())
+    if !has_cmd_all && !has_other_disallowed {
+        return Ok(None);
+    }
+    if let PeerAdmission::OnboardingCandidate { bound_mac, .. } = admission {
+        // Stock HL202 firmware batches `/fttr/subdev/cmd/all` with its own MAC
+        // topics in a single SUBSCRIBE frame. Rewrite `/fttr/subdev/cmd/all` to
+        // an isolated unrouted noop topic so SUBACK length matches without
+        // exposing broadcast commands to an unverified peer.
+        if !has_other_disallowed && has_allowed && has_cmd_all {
+            let isolated_noop = format!("/fttr/subdev/unverified/{bound_mac}/noop");
+            let mut new_body = Vec::with_capacity(body.len() + 32);
+            new_body.extend_from_slice(&body[..2]);
+            for (filter, qos) in filters {
+                let target = if filter == "/fttr/subdev/cmd/all" {
+                    isolated_noop.as_str()
+                } else {
+                    filter
+                };
+                let len = u16::try_from(target.len())
+                    .map_err(|_| "oversized isolated SUBSCRIBE topic")?;
+                new_body.extend_from_slice(&len.to_be_bytes());
+                new_body.extend_from_slice(target.as_bytes());
+                new_body.push(qos);
+            }
+            return encode_mqtt_frame(0x82, &new_body).map(Some);
+        }
+    }
+    Err("disallowed LAN MQTT subscription topic")
 }
 
 async fn read_into_buf(
@@ -1275,26 +1346,28 @@ async fn proxy_lan_connection(
                             break;
                         }
                     }
-                    let rewritten_connect =
+                    let isolated_id =
                         if let PeerAdmission::OnboardingCandidate { bound_mac, .. } = &admission {
                             // Isolate unverified onboarding connections under an unforgeable
                             // ephemeral client_id in rumqttd so an unverified peer can never
                             // collide with or kick a cold-start or reconnecting sub-ONU.
-                            let isolated_id = next_onboarding_client_id(bound_mac);
-                            match rewrite_connect_client_id(
-                                &buf[..frame_len],
-                                header.fixed_header_len,
-                                &isolated_id,
-                            ) {
-                                Ok(frame) => Some(frame),
-                                Err(reason) => {
-                                    client_limiter.log(peer_addr, "blocked", reason);
-                                    break;
-                                }
-                            }
+                            Some(next_onboarding_client_id(bound_mac))
                         } else {
                             None
                         };
+                    let force_clean_session = !matches!(admission, PeerAdmission::LocalProbe);
+                    let rewritten_connect = match rewrite_connect_frame(
+                        &buf[..frame_len],
+                        header.fixed_header_len,
+                        isolated_id.as_deref(),
+                        force_clean_session,
+                    ) {
+                        Ok(frame) => frame,
+                        Err(reason) => {
+                            client_limiter.log(peer_addr, "blocked", reason);
+                            break;
+                        }
+                    };
                     let connect_wire = rewritten_connect.as_deref().unwrap_or(&buf[..frame_len]);
                     if write_all_deadline(&mut upstream_tx, connect_wire, frame_deadline)
                         .await
@@ -1389,6 +1462,13 @@ async fn proxy_lan_connection(
                             break;
                         }
                         let payload_start = topic_end + if qos > 0 { 2 } else { 0 };
+                        if payload_start == frame_len && qos == 0 {
+                            // Stock HL202 firmware may emit a 0-byte QoS 0 PUBLISH on
+                            // fttr_data.tar.gz before sending the real archive. Drop it
+                            // without forwarding or disconnecting so the real report can arrive.
+                            buf.drain(..frame_len);
+                            continue;
+                        }
                         let payload_copy = buf[payload_start..frame_len].to_vec();
                         let mac_copy = bound_mac.clone();
                         let serial_copy = serial.clone();
@@ -1504,11 +1584,15 @@ async fn proxy_lan_connection(
                         break;
                     }
                     let body = &buf[header.fixed_header_len..frame_len];
-                    if let Err(reason) = validate_subscribe_packet(body, &admission) {
-                        client_limiter.log(peer_addr, "blocked", reason);
-                        break;
-                    }
-                    if write_all_deadline(&mut upstream_tx, &buf[..frame_len], frame_deadline)
+                    let rewritten_sub = match sanitize_subscribe_packet(body, &admission) {
+                        Ok(frame) => frame,
+                        Err(reason) => {
+                            client_limiter.log(peer_addr, "blocked", reason);
+                            break;
+                        }
+                    };
+                    let sub_wire = rewritten_sub.as_deref().unwrap_or(&buf[..frame_len]);
+                    if write_all_deadline(&mut upstream_tx, sub_wire, frame_deadline)
                         .await
                         .is_err()
                     {
@@ -2711,6 +2795,15 @@ IP address       HW type     Flags       HW address            Mask     Device
                 .await
                 .unwrap()
                 .unwrap();
+            // Empty QoS 0 telemetry PUBLISH should be dropped without disconnecting or promoting.
+            real_onu
+                .write_all(&encode(Packet::Publish(Publish::new(
+                    "/fttr/maindev/data/1A2B3C4DA111/fttr_data.tar.gz",
+                    QoS::AtMostOnce,
+                    Vec::new(),
+                ))))
+                .await
+                .unwrap();
             real_onu
                 .write_all(&encode(Packet::Publish(Publish::new(
                     "/fttr/maindev/data/1A2B3C4DA111/fttr_data.tar.gz",
@@ -3075,8 +3168,19 @@ IP address       HW type     Flags       HW address            Mask     Device
         };
         let health = "/fttr/health/999";
 
-        // clean_session=0 is rejected on remote LAN peers (prevents Graveyard OOM & hijack).
-        assert!(validate_connect_packet(&connect_body("hl202-1", false), &sub_a, health).is_err());
+        // clean_session=0 is accepted at the proxy boundary for stock HL202 compatibility,
+        // and normalized to clean_session=1 before forwarding to rumqttd.
+        assert!(validate_connect_packet(&connect_body("hl202-1", false), &sub_a, health).is_ok());
+        let mut persistent_frame = vec![
+            0x10, 0x13, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x00, 0x0e, 0x10, 0x00, 0x07,
+            b'h', b'l', b'2', b'0', b'2', b'-', b'1',
+        ];
+        let sanitized = rewrite_connect_frame(&persistent_frame, 2, None, true)
+            .unwrap()
+            .expect("clean_session=0 should be rewritten");
+        assert_eq!(sanitized[9], 0x02);
+        persistent_frame[9] = 0x02;
+        assert_eq!(sanitized, persistent_frame);
         // Reserved "fttr-" prefix (case-insensitive) is rejected on remote LAN peers,
         // protecting fttr-health-r / fttr-health-w-* from remote disconnect crashes.
         assert!(
@@ -3358,5 +3462,67 @@ IP address       HW type     Flags       HW address            Mask     Device
             assert_ne!(ids[0], "hl202-target");
             assert_ne!(ids[1], "hl202-target");
         });
+    }
+
+    #[test]
+    fn onboarding_candidate_batch_subscribe_isolates_cmd_all_and_blocks_foreign_mac() {
+        let candidate = PeerAdmission::OnboardingCandidate {
+            bound_mac: "1A2B3C4DA111".into(),
+            serial: "H3CT12345678".into(),
+        };
+        let encode_sub_body = |topics: &[(&str, u8)]| {
+            let mut body = vec![0x02, 0x1b];
+            for (topic, qos) in topics {
+                body.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+                body.extend_from_slice(topic.as_bytes());
+                body.push(*qos);
+            }
+            body
+        };
+
+        // Standalone /fttr/subdev/cmd/all remains blocked.
+        let only_all = encode_sub_body(&[("/fttr/subdev/cmd/all", 0)]);
+        assert!(sanitize_subscribe_packet(&only_all, &candidate).is_err());
+
+        // Batch subscribe with own MAC topics rewrites cmd/all to isolated noop.
+        let batch = encode_sub_body(&[
+            ("/fttr/subdev/cmd/all", 0),
+            ("/fttr/subdev/cmd/1A2B3C4DA111", 0),
+            ("/fttr/subdev/exec/1A2B3C4DA111", 1),
+        ]);
+        let rewritten = sanitize_subscribe_packet(&batch, &candidate)
+            .unwrap()
+            .expect("batch subscribe should rewrite cmd/all");
+        assert_eq!(rewritten[0], 0x82);
+        let mut idx = 1usize;
+        while (rewritten[idx] & 0x80) != 0 {
+            idx += 1;
+        }
+        let body = &rewritten[idx + 1..];
+        assert_eq!(&body[..2], &[0x02, 0x1b]);
+        let mut pos = 2usize;
+        let t1 = read_mqtt_str(body, &mut pos).unwrap();
+        let q1 = body[pos];
+        pos += 1;
+        let t2 = read_mqtt_str(body, &mut pos).unwrap();
+        let q2 = body[pos];
+        pos += 1;
+        let t3 = read_mqtt_str(body, &mut pos).unwrap();
+        let q3 = body[pos];
+        pos += 1;
+        assert_eq!(pos, body.len());
+        assert_eq!(t1, "/fttr/subdev/unverified/1A2B3C4DA111/noop");
+        assert_eq!(q1, 0);
+        assert_eq!(t2, "/fttr/subdev/cmd/1A2B3C4DA111");
+        assert_eq!(q2, 0);
+        assert_eq!(t3, "/fttr/subdev/exec/1A2B3C4DA111");
+        assert_eq!(q3, 1);
+
+        // Batch subscribe containing another ONU's MAC remains blocked.
+        let foreign = encode_sub_body(&[
+            ("/fttr/subdev/cmd/all", 0),
+            ("/fttr/subdev/cmd/1A2B3C4DA222", 0),
+        ]);
+        assert!(sanitize_subscribe_packet(&foreign, &candidate).is_err());
     }
 }
