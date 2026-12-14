@@ -345,6 +345,16 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                 trimmed.to_owned()
             }
         };
+        let mac = {
+            let raw = s.get("connection_request_mac").trim();
+            if raw.is_empty() {
+                None
+            } else {
+                Some(parse_mac(raw).ok_or_else(|| {
+                    format!("{id}: connection_request_mac must be a valid MAC address")
+                })?)
+            }
+        };
         let connection_request = super::model::ConnectionRequest {
             enabled: boolean(s.get("connection_request"), device::CONNECTION_REQUEST)
                 .map_err(|error| format!("{id}: connection_request: {error}"))?,
@@ -356,6 +366,7 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             username: s.get("connection_request_username").into(),
             password: s.get("connection_request_password").into(),
             path,
+            mac,
             port,
             ..Default::default()
         };
@@ -695,6 +706,24 @@ fn reference<'a>(
         .filter(|s| s.kind == kind)
         .ok_or_else(|| format!("missing {kind} reference {id}"))
 }
+fn parse_mac(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = if raw.contains(':') {
+        raw.split(':').collect()
+    } else if raw.contains('-') {
+        raw.split('-').collect()
+    } else {
+        return None;
+    };
+    if parts.len() != 6
+        || parts
+            .iter()
+            .any(|p| p.len() != 2 || u8::from_str_radix(p, 16).is_err())
+    {
+        return None;
+    }
+    Some(parts.join(":").to_ascii_lowercase())
+}
+
 fn boolean(value: &str, default: bool) -> Result<bool, String> {
     match value {
         "" => Ok(default),

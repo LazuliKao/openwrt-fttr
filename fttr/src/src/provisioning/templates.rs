@@ -465,6 +465,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "connection_request",
                 "connection_request_port",
                 "connection_request_path",
+                "connection_request_mac",
                 "manage_periodic_inform",
                 "connection_request_username",
                 "connection_request_password",

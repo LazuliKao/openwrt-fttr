@@ -232,6 +232,7 @@ struct Controller {
     automatic_ready: BTreeMap<String, scheduler::Reasons>,
     read_recovery: BTreeMap<String, snapshots::ReadRecovery>,
     snapshots: Option<snapshots::Store>,
+    pre_inform_cr_demands: BTreeSet<String>,
     command_cursor: Option<String>,
 }
 static CONTROLLER: OnceLock<Mutex<Controller>> = OnceLock::new();
@@ -788,6 +789,10 @@ pub(crate) fn connection_request_devices() -> BTreeMap<String, super::model::Con
         .filter(|d| !c.resets.blocks(&d.optical_sn))
         .map(|d| (d.cwmp_id.clone(), d.connection_request.clone()))
         .collect()
+}
+#[cfg(feature = "acs")]
+pub(crate) fn pre_inform_wake_demands() -> BTreeSet<String> {
+    controller().lock().unwrap().pre_inform_cr_demands.clone()
 }
 impl Controller {
     fn operation_view(&self, id: u64) -> Option<Value> {

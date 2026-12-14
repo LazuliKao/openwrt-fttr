@@ -136,9 +136,30 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
             "offline_or_stale"
         };
         let mut management = json!({"cwmp_id":d.cwmp_id,"product_class":observed.map(|d| &d.product_class),"state":state,"optical_online":online.contains(&d.optical_sn),"last_inform":at,"age_seconds":at.map(|at| time.saturating_sub(at))});
-        if let Some(observed) = observed.filter(|_| d.cwmp_enabled() && at.is_some()) {
-            if let Some(wake_status) = acs_wake_status(d, observed) {
-                management["acs_wake"] = json!(wake_status);
+        if d.cwmp_enabled() {
+            if let Some(observed) = observed.filter(|_| at.is_some()) {
+                if let Some(wake_status) = acs_wake_status(d, observed) {
+                    management["acs_wake"] = json!(wake_status);
+                }
+            } else if d.connection_request.enabled && d.connection_request.mac.is_some() {
+                let wake_status = if !d.connection_request.credentials_available() {
+                    Some(fttr_api::AcsWakeStatus {
+                        state: fttr_api::AcsWakeState::MissingCredentials,
+                        http_status: None,
+                    })
+                } else {
+                    #[cfg(feature = "acs")]
+                    {
+                        crate::acs::pre_inform_wake_status(&d.cwmp_id)
+                    }
+                    #[cfg(not(feature = "acs"))]
+                    {
+                        None
+                    }
+                };
+                if let Some(wake_status) = wake_status {
+                    management["acs_wake"] = json!(wake_status);
+                }
             }
         }
         c.management.insert(d.id.clone(), management);
@@ -198,6 +219,25 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
             fresh.insert(d.id.clone());
         }
         schedule(&mut c, d, reachable, new_boot, time);
+        let pre_inform_demand = d.cwmp_enabled()
+            && !cwmp_reachable
+            && online.contains(&d.optical_sn)
+            && d.connection_request.enabled
+            && d.connection_request.mac.is_some()
+            && (c.operations.get(&d.id).is_some_and(|op| {
+                op.stage != OperationPhase::Completed && op.stage != OperationPhase::Interrupted
+            }) || (c.config.enabled
+                && c.config.automatic
+                && (c.automatic_ready.get(&d.id).is_some_and(|r| r.0 != 0)
+                    || c.previous_facts(&d.id).is_none())));
+        if pre_inform_demand {
+            if c.pre_inform_cr_demands.insert(d.cwmp_id.clone()) {
+                #[cfg(feature = "acs")]
+                crate::acs::wake_connection_requests();
+            }
+        } else {
+            c.pre_inform_cr_demands.remove(&d.cwmp_id);
+        }
         if !c.persist_snapshots() {
             continue;
         }

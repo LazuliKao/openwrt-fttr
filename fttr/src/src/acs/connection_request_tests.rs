@@ -3,6 +3,7 @@ use super::connection_request_http::{request, Outcome, Target};
 use super::durability_tests::{Fixture, DEVICE};
 use super::*;
 use crate::provisioning::model::ConnectionRequest;
+use std::collections::BTreeSet;
 use std::io::BufRead;
 use std::time::Instant;
 
@@ -271,7 +272,9 @@ fn slow_connection_request_does_not_block_another_device() {
     config.insert(fast_id.into(), configs(&fast_url).remove(DEVICE).unwrap());
     crate::runtime::block_on(async {
         let mut worker = Worker::default();
-        worker.poll_async(&fixture.0, &config, Instant::now()).await;
+        worker
+            .poll_async(&fixture.0, &config, &BTreeSet::new(), Instant::now())
+            .await;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let view = fixture.0.execute_small(json!({"op":"devices"}));
@@ -458,4 +461,50 @@ fn manual_path_overrides_the_reported_url_suffix() {
 
     assert_eq!(target.suffix, "/forced/cr");
     assert_eq!(target.address.port(), credentials.port.get());
+}
+
+#[test]
+fn mac_resolution_prefers_dhcp_leases_and_falls_back_to_complete_arp() {
+    let leases = "1797272133 78:26:a6:64:96:f2 192.168.46.128 * 01:78:26:a6:64:96:f2\n";
+    let arp = "IP address       HW type     Flags       HW address            Mask     Device\n\
+192.168.46.128   0x1         0x2         78:26:a6:64:96:f2     *        br-tr069\n\
+192.168.46.129   0x1         0x0         aa:bb:cc:dd:ee:01     *        br-tr069\n\
+192.168.22.120   0x1         0x2         74:ad:cb:3b:a2:1d     *        br-lan\n";
+
+    assert_eq!(
+        super::connection_request_proof::resolve_ip_from_sources("78:26:a6:64:96:f2", leases, arp),
+        Some("192.168.46.128".parse().unwrap())
+    );
+    assert_eq!(
+        super::connection_request_proof::resolve_ip_from_sources("74:ad:cb:3b:a2:1d", leases, arp),
+        Some("192.168.22.120".parse().unwrap())
+    );
+    assert_eq!(
+        super::connection_request_proof::resolve_ip_from_sources("aa:bb:cc:dd:ee:01", leases, arp),
+        None
+    );
+}
+
+#[test]
+fn pre_inform_demand_records_unresolved_mac_without_prior_inform() {
+    let fixture = Fixture::new();
+    fixture.0.stopped.store(false, Ordering::Release);
+    fixture.0.state.lock().unwrap().devices.remove(DEVICE);
+    let mut creds = credentials();
+    creds.mac = Some("02:00:00:00:00:99".into());
+    let configs = BTreeMap::from([(DEVICE.into(), creds)]);
+    let demands = BTreeSet::from([DEVICE.into()]);
+    let mut worker = Worker::default();
+
+    worker.poll_with_demands(&fixture.0, &configs, &demands, Instant::now());
+
+    let state = fixture.0.state.lock().unwrap();
+    let status = state
+        .pre_inform_requests
+        .get(DEVICE)
+        .expect("pre_inform_requests entry");
+    let view = status
+        .view(&fixture.0.endpoint_id, Instant::now())
+        .expect("wake view");
+    assert_eq!(view.state, fttr_api::AcsWakeState::AddressUnresolved);
 }

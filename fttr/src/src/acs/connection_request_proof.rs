@@ -49,6 +49,58 @@ pub(super) fn target(device: &Device, config: &ConnectionRequest) -> Result<Targ
     Target::parse(url, &device.peer).map(|t| t.effective(config))
 }
 
+/// Resolve a pre-Inform static Connection Request target from `config.mac`
+/// using local DHCP leases first, then the kernel ARP table.
+pub(super) fn static_target(config: &ConnectionRequest) -> Result<Target, Outcome> {
+    let mac = config.mac.as_deref().ok_or(Outcome::InvalidUrl)?;
+    let ip = resolve_mac_ip(mac).ok_or(Outcome::AddressUnresolved)?;
+    Ok(Target::from_static(ip, config))
+}
+
+fn resolve_mac_ip(mac: &str) -> Option<std::net::IpAddr> {
+    let leases = std::fs::read_to_string("/tmp/dhcp.leases").unwrap_or_default();
+    let arp = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+    resolve_ip_from_sources(mac, &leases, &arp)
+}
+
+pub(super) fn resolve_ip_from_sources(
+    mac: &str,
+    leases_content: &str,
+    arp_content: &str,
+) -> Option<std::net::IpAddr> {
+    for line in leases_content.lines() {
+        let mut fields = line.split_whitespace();
+        let (_expiry, lease_mac, ip) = match (fields.next(), fields.next(), fields.next()) {
+            (Some(e), Some(m), Some(ip)) => (e, m, ip),
+            _ => continue,
+        };
+        if lease_mac.eq_ignore_ascii_case(mac) {
+            if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
+                if !addr.is_unspecified() {
+                    return Some(addr);
+                }
+            }
+        }
+    }
+    for line in arp_content.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let (ip, _hw_type, flags, hw_addr) =
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(ip), Some(hw), Some(flags), Some(mac)) => (ip, hw, flags, mac),
+                _ => continue,
+            };
+        if flags == "0x0" || !hw_addr.eq_ignore_ascii_case(mac) {
+            continue;
+        }
+        if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
+            if !addr.is_unspecified() {
+                return Some(addr);
+            }
+        }
+    }
+    None
+}
+
 impl Proof {
     pub(super) fn config(&self) -> ConnectionRequest {
         self.config.clone()

@@ -66,6 +66,20 @@ fn connection_request_rejects_invalid_manual_paths() {
 }
 
 #[test]
+fn connection_request_mac_is_normalized_and_validated() {
+    let valid = format!("{DEVICE} option connection_request_mac '78-26-A6-64-96-F2'\n");
+    let config = parse(&valid).unwrap();
+    assert_eq!(
+        config.devices[0].connection_request.mac.as_deref(),
+        Some("78:26:a6:64:96:f2")
+    );
+    for invalid in ["78:26:a6:64:96", "78:26:a6:64:96:zz", "not-a-mac"] {
+        let bad = format!("{DEVICE} option connection_request_mac '{invalid}'\n");
+        assert!(parse(&bad).is_err(), "accepted {invalid}");
+    }
+}
+
+#[test]
 fn connection_request_toggle_changes_revision_without_changing_credentials() {
     let text = format!("{DEVICE} option connection_request '0'\n option connection_request_username 'existing user'\n option connection_request_password 'existing secret'\n");
     let disabled = parse(&text).unwrap();

@@ -16,6 +16,7 @@ pub(super) enum Outcome {
     AuthenticationRejected { http_status: u16 },
     DigestChallengeUnavailable { http_status: u16 },
     InvalidUrl,
+    AddressUnresolved,
     MissingCredentials,
     TransportError,
     ResponseTooLarge,
@@ -32,6 +33,18 @@ pub(super) struct Target {
 }
 
 impl Target {
+    pub(super) fn from_static(ip: IpAddr, config: &ConnectionRequest) -> Self {
+        let suffix = if config.path.is_empty() {
+            "/".to_owned()
+        } else {
+            config.path.clone()
+        };
+        Self {
+            scheme: "http".into(),
+            address: SocketAddr::new(ip, config.port.get()),
+            suffix,
+        }
+    }
     pub(super) fn effective(mut self, config: &ConnectionRequest) -> Self {
         self.address.set_port(config.port.get());
         self

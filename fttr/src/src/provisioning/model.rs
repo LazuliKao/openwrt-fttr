@@ -247,6 +247,9 @@ pub struct ConnectionRequest {
     /// Manual connection-request path suffix; empty means infer from the
     /// device's reported ConnectionRequestURL.
     pub path: String,
+    /// Optional management-interface MAC address used to resolve the CPE's IP
+    /// from DHCP leases or ARP before any Inform is received.
+    pub mac: Option<String>,
     pub port: std::num::NonZeroU16,
     pub(crate) authorization: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -260,6 +263,7 @@ impl Default for ConnectionRequest {
             username: String::new(),
             password: String::new(),
             path: String::new(),
+            mac: None,
             port: const {
                 match std::num::NonZeroU16::new(device::CONNECTION_REQUEST_PORT) {
                     Some(port) => port,
@@ -296,6 +300,7 @@ impl ConnectionRequest {
             && self.username == other.username
             && self.password == other.password
             && self.path == other.path
+            && self.mac == other.mac
             && self.port == other.port
             && std::sync::Arc::ptr_eq(&self.authorization, &other.authorization)
     }

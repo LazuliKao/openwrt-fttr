@@ -162,6 +162,7 @@ defaults! {
         CONNECTION_REQUEST: bool = true,
         CONNECTION_REQUEST_PORT: u16 = super::acs::PORT,
         CONNECTION_REQUEST_PATH: Option<&str> = None,
+        CONNECTION_REQUEST_MAC: Option<&str> = None,
         MANAGE_PERIODIC_INFORM: bool = true,
         WIFI_CLEANUP: &str = "disable",
         // 0 keeps WLAN instances the contract reserves for vendor features out

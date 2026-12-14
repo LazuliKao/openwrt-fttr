@@ -108,6 +108,7 @@ impl Status {
             }
             Outcome::Rejected { http_status } => (Phase::HttpRejected, Some(http_status)),
             Outcome::InvalidUrl => (Phase::InvalidUrl, None),
+            Outcome::AddressUnresolved => (Phase::AddressUnresolved, None),
             Outcome::TransportError => (Phase::TransportError, None),
             Outcome::ResponseTooLarge => (Phase::ResponseTooLarge, None),
             Outcome::Requesting => (Phase::Requesting, None),
@@ -134,6 +135,10 @@ impl State {
         self.live_sessions.insert(device.into(), Instant::now());
         if inform {
             if let Some(status) = self.connection_requests.get_mut(device) {
+                status.inform_at = Some(now());
+                status.retry_at = status.started + MIN_SPACING;
+            }
+            if let Some(status) = self.pre_inform_requests.get_mut(device) {
                 status.inform_at = Some(now());
                 status.retry_at = status.started + MIN_SPACING;
             }
@@ -171,8 +176,19 @@ impl Worker {
         configs: &BTreeMap<String, ConnectionRequest>,
         at: Instant,
     ) {
+        self.poll_with_demands(server, configs, &BTreeSet::new(), at);
+    }
+
+    #[cfg(test)]
+    pub(super) fn poll_with_demands(
+        &mut self,
+        server: &Arc<Server>,
+        configs: &BTreeMap<String, ConnectionRequest>,
+        demands: &BTreeSet<String>,
+        at: Instant,
+    ) {
         crate::runtime::block_on(async {
-            self.poll_async(server, configs, at).await;
+            self.poll_async(server, configs, demands, at).await;
             while let Some(result) = self.jobs.join_next().await {
                 if let Ok(id) = result {
                     self.inflight.remove(&id);
@@ -185,6 +201,7 @@ impl Worker {
         &mut self,
         server: &Arc<Server>,
         configs: &BTreeMap<String, ConnectionRequest>,
+        demands: &BTreeSet<String>,
         at: Instant,
     ) {
         while let Some(result) = self.jobs.try_join_next() {
@@ -209,6 +226,11 @@ impl Worker {
                 state
                     .connection_requests
                     .retain(|id, _| configs.get(id).is_some_and(|c| c.enabled));
+                state.pre_inform_requests.retain(|id, _| {
+                    configs
+                        .get(id)
+                        .is_some_and(|c| c.enabled && c.mac.is_some())
+                });
                 for (id, config) in configs.iter().filter(|(_, config)| {
                     config.enabled
                         && config.credentials_available()
@@ -305,53 +327,127 @@ impl Worker {
                 }
                 job
             };
-            let Some((id, queued, credentials, target, source)) = job else {
+            if let Some((id, queued, credentials, target, source)) = job {
+                self.inflight.insert(id.clone());
+                let server = server.clone();
+                self.jobs.spawn(async move {
+                    let outcome = connection_request_http::request_async(
+                        &target,
+                        &credentials,
+                        |sending_credentials| {
+                            let mut state = server.state.lock().unwrap();
+                            let needed = endpoint::active(&source)
+                                && !state.live_sessions.contains_key(&id)
+                                && state
+                                    .connection_requests
+                                    .get(&id)
+                                    .is_some_and(|s| s.started == at && s.inform_at.is_none())
+                                && state.tasks.get(&queued).is_some_and(|t| {
+                                    t.state == TaskState::Queued
+                                        && state.dispatch_allowed(t).is_ok()
+                                })
+                                && state.devices.get(&id).is_some_and(|device| {
+                                    device.endpoint_id == source.endpoint_id
+                                        && proof::target(device, &credentials).as_ref()
+                                            == Ok(&target)
+                                });
+                            if needed && sending_credentials {
+                                if let Some(proof) = state.connection_request_proofs.get_mut(&id) {
+                                    proof.sending_credentials();
+                                }
+                            }
+                            needed
+                        },
+                    )
+                    .await;
+                    let mut state = server.state.lock().unwrap();
+                    let accepted = matches!(outcome, Outcome::Accepted { .. });
+                    if let Some(proof) = state.connection_request_proofs.get_mut(&id) {
+                        proof.authenticated(at, accepted);
+                    }
+                    if let Some(status) = state
+                        .connection_requests
+                        .get_mut(&id)
+                        .filter(|s| s.started == at)
+                    {
+                        status.finish(outcome, Instant::now().max(at));
+                        if !accepted && status.inform_at.is_none() {
+                            state.withdraw_wakeup(&id, queued);
+                        }
+                    }
+                    wake();
+                    id
+                });
+                continue;
+            }
+            let pre_job = {
+                let mut state = server.state.lock().unwrap();
+                let mut pre_job = None;
+                if endpoint::active(server) {
+                    for id in demands {
+                        if state.devices.contains_key(id)
+                            || self.inflight.contains(id)
+                            || state.live_sessions.contains_key(id)
+                        {
+                            continue;
+                        }
+                        let Some(config) = configs.get(id) else {
+                            continue;
+                        };
+                        if !config.enabled || config.mac.is_none() {
+                            continue;
+                        }
+                        let previous = state.pre_inform_requests.get(id);
+                        if previous.is_some_and(|s| at < s.retry_at) {
+                            continue;
+                        }
+                        let misses = previous.map_or(0, |s| {
+                            if s.inform_at.is_some() {
+                                0
+                            } else {
+                                s.misses.saturating_add(1)
+                            }
+                        });
+                        let target = if !config.credentials_available()
+                            || !config
+                                .authorization
+                                .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            Err(Outcome::MissingCredentials)
+                        } else {
+                            proof::static_target(config)
+                        };
+                        let mut status = Status::new(at, 0, misses, config, &server.endpoint_id);
+                        match target {
+                            Ok(target) => {
+                                state.pre_inform_requests.insert(id.clone(), status);
+                                pre_job = Some((id.clone(), config.clone(), target));
+                                break;
+                            }
+                            Err(outcome) => {
+                                status.finish(outcome, at);
+                                state.pre_inform_requests.insert(id.clone(), status);
+                            }
+                        }
+                    }
+                }
+                pre_job
+            };
+            let Some((id, credentials, target)) = pre_job else {
                 return;
             };
             self.inflight.insert(id.clone());
             let server = server.clone();
             self.jobs.spawn(async move {
-                let outcome = connection_request_http::request_async(
-                    &target,
-                    &credentials,
-                    |sending_credentials| {
-                        let mut state = server.state.lock().unwrap();
-                        let needed = endpoint::active(&source)
-                            && !state.live_sessions.contains_key(&id)
-                            && state
-                                .connection_requests
-                                .get(&id)
-                                .is_some_and(|s| s.started == at && s.inform_at.is_none())
-                            && state.tasks.get(&queued).is_some_and(|t| {
-                                t.state == TaskState::Queued && state.dispatch_allowed(t).is_ok()
-                            })
-                            && state.devices.get(&id).is_some_and(|device| {
-                                device.endpoint_id == source.endpoint_id
-                                    && proof::target(device, &credentials).as_ref() == Ok(&target)
-                            });
-                        if needed && sending_credentials {
-                            if let Some(proof) = state.connection_request_proofs.get_mut(&id) {
-                                proof.sending_credentials();
-                            }
-                        }
-                        needed
-                    },
-                )
-                .await;
+                let outcome =
+                    connection_request_http::request_async(&target, &credentials, |_| true).await;
                 let mut state = server.state.lock().unwrap();
-                let accepted = matches!(outcome, Outcome::Accepted { .. });
-                if let Some(proof) = state.connection_request_proofs.get_mut(&id) {
-                    proof.authenticated(at, accepted);
-                }
                 if let Some(status) = state
-                    .connection_requests
+                    .pre_inform_requests
                     .get_mut(&id)
                     .filter(|s| s.started == at)
                 {
                     status.finish(outcome, Instant::now().max(at));
-                    if !accepted && status.inform_at.is_none() {
-                        state.withdraw_wakeup(&id, queued);
-                    }
                 }
                 wake();
                 id
@@ -365,17 +461,20 @@ pub(super) fn start() {
         crate::runtime::spawn_service("ACS connection requests", async {
             let mut worker = Worker::default();
             while !crate::runtime::is_stopping() {
-                let Ok((server, configs)) = crate::runtime::spawn_blocking(|| {
+                let Ok((server, configs, demands)) = crate::runtime::spawn_blocking(|| {
                     let configs = crate::provisioning::connection_request_devices();
+                    let demands = crate::provisioning::controller::pre_inform_wake_demands();
                     let server = init();
                     super::periodic_policy::poll(&server, &configs);
-                    (server, configs)
+                    (server, configs, demands)
                 })
                 .await
                 else {
                     break;
                 };
-                worker.poll_async(&server, &configs, Instant::now()).await;
+                worker
+                    .poll_async(&server, &configs, &demands, Instant::now())
+                    .await;
                 tokio::select! {
                     _ = WAKE.notified() => (),
                     _ = tokio::time::sleep(Duration::from_secs(1)) => (),

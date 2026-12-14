@@ -58,6 +58,8 @@ impl Controller {
             && a.manage_periodic_inform == b.manage_periodic_inform
             && a.username == b.username
             && a.password == b.password
+            && a.path == b.path
+            && a.mac == b.mac
             && a.port == b.port
     }
 

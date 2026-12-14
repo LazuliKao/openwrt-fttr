@@ -123,6 +123,7 @@ pub enum ManagementState {
 }
 wire_enum!(AcsWakeState {
     MissingCredentials => "missing_credentials",
+    AddressUnresolved => "address_unresolved",
     InvalidUrl => "invalid_url",
     AuthenticationRejected => "authentication_rejected",
     DigestChallengeUnavailable => "digest_challenge_unavailable",

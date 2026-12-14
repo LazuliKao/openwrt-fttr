@@ -105,6 +105,8 @@ struct State {
     #[serde(skip)]
     connection_requests: BTreeMap<String, connection_request::Status>,
     #[serde(skip)]
+    pre_inform_requests: BTreeMap<String, connection_request::Status>,
+    #[serde(skip)]
     periodic_inform: BTreeMap<String, periodic_policy::Policy>,
     #[serde(skip)]
     interval_authorizations: BTreeMap<u64, periodic_task::Authorization>,
@@ -445,6 +447,20 @@ pub(crate) fn observations() -> (
 
 pub(crate) fn finish_followup(device: &str, task: u64) {
     init().state.lock().unwrap().finish_followup(device, task);
+}
+
+pub(crate) fn wake_connection_requests() {
+    connection_request::wake();
+}
+
+pub(crate) fn pre_inform_wake_status(device_id: &str) -> Option<fttr_api::AcsWakeStatus> {
+    let server = init();
+    let state = server.state.lock().unwrap();
+    let at = std::time::Instant::now();
+    state
+        .pre_inform_requests
+        .get(device_id)
+        .and_then(|status| status.view(&server.endpoint_id, at))
 }
 
 pub fn transact(command: crate::cwmp::transport::Command) -> crate::cwmp::transport::Reply {
