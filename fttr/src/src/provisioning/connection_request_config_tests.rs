@@ -119,7 +119,6 @@ fn selecting_a_business_contract_does_not_select_connection_request_credentials(
 
     let request = &config.devices[0].connection_request;
     assert!(request.enabled);
-    assert!(request.defaults);
     assert!(request.username.is_empty());
     assert!(request.password.is_empty());
     assert_eq!(request.port.get(), 7547);

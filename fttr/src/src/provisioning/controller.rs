@@ -786,26 +786,8 @@ pub(crate) fn connection_request_devices() -> BTreeMap<String, super::model::Con
         .devices
         .iter()
         .filter(|d| !c.resets.blocks(&d.optical_sn))
-        .map(|d| (d.cwmp_id.clone(), c.connection_request_policy(d)))
+        .map(|d| (d.cwmp_id.clone(), d.connection_request.clone()))
         .collect()
-}
-impl Controller {
-    fn connection_request_policy(&self, device: &Device) -> super::model::ConnectionRequest {
-        let mut policy = device.connection_request.clone();
-        if policy.defaults {
-            if let Some(credentials) = self
-                .management
-                .get(&device.id)
-                .and_then(|m| m["product_class"].as_str())
-                .and_then(crate::devices::cwmp_credentials)
-            {
-                policy.username = credentials.username;
-                policy.password = credentials.password;
-                policy.defaults = false;
-            }
-        }
-        policy
-    }
 }
 impl Controller {
     fn operation_view(&self, id: u64) -> Option<Value> {
@@ -1147,28 +1129,6 @@ mod tests {
         assert_eq!(view["devices"][0]["mqtt"]["state"], "online");
         assert_eq!(view["pending_devices"], json!([]));
         assert_ne!(view["devices"][0]["acs_bootstrap"]["state"], "not_required");
-    }
-    #[test]
-    fn connection_request_defaults_follow_observed_identity_and_preserve_explicit_credentials() {
-        let mut c = Controller::default();
-        let mut d = operation(OperationPhase::Completed, false).device;
-        d.connection_request.defaults = true;
-        assert!(c.connection_request_policy(&d).defaults);
-        c.management
-            .insert(d.id.clone(), json!({"product_class":"HL202-DU-C"}));
-        for adapter in ["none", "hl202-mqtt", "hl202-cu", "vendor-ct-candidate"] {
-            d.provisioning_adapter = adapter.into();
-            let policy = c.connection_request_policy(&d);
-            assert_eq!(policy.defaults, !cfg!(feature = "device-hl202"));
-            if cfg!(feature = "device-hl202") {
-                assert!(policy.credentials_available());
-            }
-        }
-        d.connection_request.defaults = false;
-        d.connection_request.username = "explicit-user".into();
-        d.connection_request.password = "example-secret".into();
-        assert_eq!(c.connection_request_policy(&d).username, "explicit-user");
-        assert_eq!(c.connection_request_policy(&d).password, "example-secret");
     }
     #[test]
     fn hwtc_identity_matches_serial_across_models() {

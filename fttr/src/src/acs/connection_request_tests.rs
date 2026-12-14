@@ -9,7 +9,6 @@ use std::time::Instant;
 fn credentials() -> ConnectionRequest {
     ConnectionRequest {
         enabled: true,
-        defaults: false,
         username: "cr-user".into(),
         password: "cr-pass".into(),
         ..Default::default()

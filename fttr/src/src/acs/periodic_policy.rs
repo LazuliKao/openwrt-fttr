@@ -18,7 +18,6 @@ enum Phase {
     Readback,
     Verified,
     ManualRequired,
-    DefaultCredentialsUnavailable,
     MissingCredentials,
     Unsupported,
     Unreachable,
@@ -122,15 +121,10 @@ impl Policy {
                     } else {
                         self.stop(Phase::ManualRequired,"CR off: manually enable PeriodicInformEnable and set interval 1..180; no automatic writes");
                     }
-                } else if self.config.defaults {
-                    self.stop(
-                        Phase::DefaultCredentialsUnavailable,
-                        "no verified factory Connection Request credential profile is available",
-                    );
                 } else if !self.config.credentials_available() {
                     self.stop(
                         Phase::MissingCredentials,
-                        "custom Connection Request credentials are missing or invalid",
+                        "Connection Request credentials are missing or invalid",
                     );
                 } else if self.observed_enable != Some(true) {
                     self.stop(Phase::ManualRequired,"manually enable PeriodicInformEnable; interval-only authorization cannot enable it");
@@ -171,7 +165,6 @@ impl Policy {
             }
             Phase::Verified
             | Phase::ManualRequired
-            | Phase::DefaultCredentialsUnavailable
             | Phase::MissingCredentials
             | Phase::Unsupported
             | Phase::Unreachable
@@ -191,7 +184,6 @@ impl Policy {
             Phase::AwaitingProof
             | Phase::Verified
             | Phase::ManualRequired
-            | Phase::DefaultCredentialsUnavailable
             | Phase::MissingCredentials
             | Phase::Unsupported
             | Phase::Unreachable

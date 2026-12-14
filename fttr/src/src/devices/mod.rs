@@ -160,14 +160,6 @@ pub struct CwmpCredentials {
     pub username: String,
     pub password: String,
 }
-pub(crate) fn cwmp_credentials(product_class: &str) -> Option<CwmpCredentials> {
-    #[cfg(feature = "device-hl202")]
-    if let Some(credentials) = hl202::cwmp_credentials(product_class) {
-        return Some(credentials);
-    }
-    let _ = product_class;
-    None
-}
 pub async fn ensure_mqtt_management_wan_async<F: std::future::Future<Output = bool>>(
     device_id: &str,
     vlans: &[u32],

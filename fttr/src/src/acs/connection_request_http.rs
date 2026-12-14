@@ -17,7 +17,6 @@ pub(super) enum Outcome {
     DigestChallengeUnavailable { http_status: u16 },
     InvalidUrl,
     MissingCredentials,
-    DefaultCredentialsUnavailable,
     TransportError,
     ResponseTooLarge,
     Requesting,
@@ -89,9 +88,6 @@ pub(super) async fn request_async(
     credentials: &ConnectionRequest,
     allowed: impl FnMut(bool) -> bool,
 ) -> Outcome {
-    if credentials.defaults {
-        return Outcome::DefaultCredentialsUnavailable;
-    }
     if !credentials.credentials_available()
         || !credentials
             .authorization

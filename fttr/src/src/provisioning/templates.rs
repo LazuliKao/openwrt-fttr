@@ -463,7 +463,6 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "wifi_cleanup",
                 "wifi_cleanup_reserved",
                 "connection_request",
-                "connection_request_defaults",
                 "connection_request_port",
                 "connection_request_path",
                 "manage_periodic_inform",

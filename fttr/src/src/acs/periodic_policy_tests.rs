@@ -6,7 +6,6 @@ const NS: &str = "urn:dslforum-org:cwmp-1-0";
 
 fn config() -> ConnectionRequest {
     ConnectionRequest {
-        defaults: false,
         username: "test-user".into(),
         password: "test-password".into(),
         ..Default::default()
@@ -277,34 +276,21 @@ fn disabled_policy_only_reads_and_requires_manual_enabled_short_interval() {
 }
 
 #[test]
-fn unavailable_factory_or_missing_credentials_never_raise_interval() {
-    for (config, expected) in [
-        (
-            ConnectionRequest::default(),
-            "default_credentials_unavailable",
-        ),
-        (
-            ConnectionRequest {
-                defaults: false,
-                ..Default::default()
-            },
-            "missing_credentials",
-        ),
-    ] {
-        let fixture = fixture("Device");
-        poll(&fixture, &config);
-        values(&fixture, "Device", true, 5);
+fn missing_credentials_never_raise_interval() {
+    let config = ConnectionRequest::default();
+    let fixture = fixture("Device");
+    poll(&fixture, &config);
+    values(&fixture, "Device", true, 5);
 
-        assert_eq!(poll(&fixture, &config)["state"], expected);
-        assert!(fixture
-            .0
-            .state
-            .lock()
-            .unwrap()
-            .tasks
-            .values()
-            .all(|task| task.method != "SetParameterValues"));
-    }
+    assert_eq!(poll(&fixture, &config)["state"], "missing_credentials");
+    assert!(fixture
+        .0
+        .state
+        .lock()
+        .unwrap()
+        .tasks
+        .values()
+        .all(|task| task.method != "SetParameterValues"));
 }
 
 #[test]

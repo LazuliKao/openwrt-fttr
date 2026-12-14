@@ -122,7 +122,6 @@ pub enum ManagementState {
     WaitingTransport,
 }
 wire_enum!(AcsWakeState {
-    DefaultCredentialsUnavailable => "default_credentials_unavailable",
     MissingCredentials => "missing_credentials",
     InvalidUrl => "invalid_url",
     AuthenticationRejected => "authentication_rejected",

@@ -112,9 +112,7 @@ impl Status {
             Outcome::ResponseTooLarge => (Phase::ResponseTooLarge, None),
             Outcome::Requesting => (Phase::Requesting, None),
             Outcome::Unauthenticated => (Phase::Unauthenticated, None),
-            Outcome::MissingCredentials
-            | Outcome::DefaultCredentialsUnavailable
-            | Outcome::Superseded => return None,
+            Outcome::MissingCredentials | Outcome::Superseded => return None,
         };
         Some(AcsWakeStatus { state, http_status })
     }
@@ -213,7 +211,6 @@ impl Worker {
                     .retain(|id, _| configs.get(id).is_some_and(|c| c.enabled));
                 for (id, config) in configs.iter().filter(|(_, config)| {
                     config.enabled
-                        && !config.defaults
                         && config.credentials_available()
                         && config
                             .authorization
@@ -279,9 +276,7 @@ impl Worker {
                             s.misses.saturating_add(1)
                         }
                     });
-                    let target = if config.defaults {
-                        Err(Outcome::DefaultCredentialsUnavailable)
-                    } else if !config.credentials_available()
+                    let target = if !config.credentials_available()
                         || !config
                             .authorization
                             .load(std::sync::atomic::Ordering::Acquire)

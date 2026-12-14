@@ -242,7 +242,6 @@ pub struct OpenwrtNetwork {
 pub struct ConnectionRequest {
     pub enabled: bool,
     pub manage_periodic_inform: bool,
-    pub defaults: bool,
     pub username: String,
     pub password: String,
     /// Manual connection-request path suffix; empty means infer from the
@@ -258,7 +257,6 @@ impl Default for ConnectionRequest {
         Self {
             enabled: device::CONNECTION_REQUEST,
             manage_periodic_inform: device::MANAGE_PERIODIC_INFORM,
-            defaults: device::CONNECTION_REQUEST_DEFAULTS,
             username: String::new(),
             password: String::new(),
             path: String::new(),
@@ -275,8 +273,7 @@ impl Default for ConnectionRequest {
 
 impl ConnectionRequest {
     pub fn credentials_available(&self) -> bool {
-        !self.defaults
-            && !self.username.is_empty()
+        !self.username.is_empty()
             && !self.password.is_empty()
             && !self.username.contains(':')
             && [&self.username, &self.password]
@@ -296,7 +293,6 @@ impl ConnectionRequest {
     pub(crate) fn same_policy(&self, other: &Self) -> bool {
         self.enabled == other.enabled
             && self.manage_periodic_inform == other.manage_periodic_inform
-            && self.defaults == other.defaults
             && self.username == other.username
             && self.password == other.password
             && self.path == other.path

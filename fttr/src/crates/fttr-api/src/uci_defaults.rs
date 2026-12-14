@@ -160,7 +160,6 @@ defaults! {
         PROVISIONING_ADAPTER: &str = "none",
         OPENWRT_OMCI_MANAGED: bool = false,
         CONNECTION_REQUEST: bool = true,
-        CONNECTION_REQUEST_DEFAULTS: bool = true,
         CONNECTION_REQUEST_PORT: u16 = super::acs::PORT,
         CONNECTION_REQUEST_PATH: Option<&str> = None,
         MANAGE_PERIODIC_INFORM: bool = true,

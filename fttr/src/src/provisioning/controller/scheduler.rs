@@ -417,21 +417,14 @@ fn acs_wake_status(
     if !device.connection_request.enabled {
         return None;
     }
-    let state = if device.connection_request.defaults
-        && crate::devices::cwmp_credentials(&observed.product_class).is_none()
-    {
-        AcsWakeState::DefaultCredentialsUnavailable
-    } else if !device.connection_request.defaults
-        && !device.connection_request.credentials_available()
-    {
-        AcsWakeState::MissingCredentials
+    if !device.connection_request.credentials_available() {
+        Some(AcsWakeStatus {
+            state: AcsWakeState::MissingCredentials,
+            http_status: None,
+        })
     } else {
-        return observed.acs_wake;
-    };
-    Some(AcsWakeStatus {
-        state,
-        http_status: None,
-    })
+        observed.acs_wake
+    }
 }
 
 fn bootstrap_free_consumers_ready(

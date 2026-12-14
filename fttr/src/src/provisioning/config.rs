@@ -318,13 +318,6 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             device::WIFI_CLEANUP_RESERVED,
         )
         .map_err(|error| format!("{id}: wifi_cleanup_reserved: {error}"))?;
-        let use_defaults = boolean(
-            s.get("connection_request_defaults"),
-            device::CONNECTION_REQUEST_DEFAULTS
-                && (s.get("connection_request_username").is_empty()
-                    || s.get("connection_request_password").is_empty()),
-        )
-        .map_err(|error| format!("{id}: connection_request_defaults: {error}"))?;
         let port = if s.get("connection_request_port").is_empty() {
             super::model::ConnectionRequest::default().port
         } else {
@@ -360,7 +353,6 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                 device::MANAGE_PERIODIC_INFORM,
             )
             .map_err(|error| format!("{id}: manage_periodic_inform: {error}"))?,
-            defaults: use_defaults,
             username: s.get("connection_request_username").into(),
             password: s.get("connection_request_password").into(),
             path,
