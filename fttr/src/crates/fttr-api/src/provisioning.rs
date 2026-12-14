@@ -285,6 +285,9 @@ pub struct CwmpCapabilities {
     pub wan: String,
     pub wlan: String,
     pub binding: String,
+    /// Encryption modes the resolved contract has verified, in offer order.
+    #[serde(default)]
+    pub wlan_modes: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
@@ -878,4 +881,8 @@ pub struct DeviceSync {
     pub services: Vec<SyncItem>,
     pub ssids: Vec<SyncItem>,
     pub wifi_sync: WifiSync,
+    /// Encryption modes the device's resolved contract supports, even when the
+    /// backend is a command transport and no CWMP session exists.
+    #[serde(default)]
+    pub wlan_modes: Vec<String>,
 }

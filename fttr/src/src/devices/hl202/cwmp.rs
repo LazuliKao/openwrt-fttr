@@ -21,15 +21,9 @@ pub const CONTRACT: Contract = Contract {
         ..cu::BASE.wan
     },
     wlan: WlanContract {
-        radio_slots: TR098_SLOTS,
-        wpa2_beacon: "WPA2",
-        wpa_wpa2_beacon: "WPA/WPA2",
         nat_writable_exception: true,
         passphrase_fallback: true,
-        radio_enabled: "RadioEnabled",
-        advertisement: "BeaconAdvertisementEnabled",
-        open_authentication: "None",
-        reserved_instances: &[],
+        ..TR181_WLAN
     },
     ..cu::BASE
 };

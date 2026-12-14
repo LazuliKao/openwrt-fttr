@@ -1732,7 +1732,7 @@ mod tests {
                     .find(|p| p.name.ends_with(".IEEE11iAuthenticationMode"))
                     .unwrap()
                     .value,
-                "PSKAuthentication"
+                "SAEAuthentication"
             );
             assert_eq!(
                 p.iter()
@@ -1761,6 +1761,13 @@ mod tests {
                     .unwrap()
                     .value,
                 "AESEncryption"
+            );
+            assert_eq!(
+                p.iter()
+                    .find(|p| p.name.ends_with(".IEEE11iAuthenticationMode"))
+                    .unwrap()
+                    .value,
+                "PSKandSAEAuthentication"
             );
             assert_eq!(
                 p.iter()

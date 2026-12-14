@@ -143,6 +143,39 @@ mod tests {
         assert!(r.tick(&d, true, true, false, false));
         RPC.with(|r| assert_eq!(r.borrow().1.len(), calls));
     }
+    #[cfg(feature = "device-hl202")]
+    #[test]
+    fn one_unresolved_ssid_blocks_only_that_item() {
+        use crate::cwmp::compiler::compile_device;
+        use crate::cwmp::path::EndpointMap;
+        use crate::provisioning::model::{EndpointRef, WifiSecurity, WlanIntent};
+        let mut d = device();
+        d.provisioning_adapter = "hl202-cu".into();
+        let template = d.items[0].clone();
+        let item = |slot: u32| Item {
+            id: format!("wifi{slot}"),
+            wlan_intent: Some(WlanIntent {
+                endpoint: EndpointRef::Ssid { radio: 2, slot },
+                ssid: format!("ssid{slot}"),
+                enabled: None,
+                broadcast: None,
+                security: Some(WifiSecurity::Wpa2Psk),
+                key: Some("passphrase".into()),
+            }),
+            ..template.clone()
+        };
+        d.items = vec![item(1), item(2)];
+        // Only slot 1 has an instance; slot 2 fails compilation on its own.
+        let mut map = EndpointMap::default();
+        map.0
+            .insert(EndpointRef::Ssid { radio: 2, slot: 1 }, format!("{ROOT}1"));
+        compile_device(&mut d, &map);
+        assert!(d.items[0].blocked.is_none(), "{:?}", d.items[0].blocked);
+        assert!(!d.items[0].parameters.is_empty());
+        assert!(d.items[1].blocked.is_some());
+        assert!(d.items[1].parameters.is_empty());
+    }
+
     #[cfg(feature = "device-zte")]
     #[test]
     fn contract_reserved_instances_join_the_preserve_list() {

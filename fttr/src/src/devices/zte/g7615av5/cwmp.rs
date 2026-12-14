@@ -14,36 +14,42 @@ pub const CONTRACT: Contract = Contract {
     // OTHER/VLAN 1093 connection were written and read back.
     writes_verified: true,
     supported_services: &["INTERNET", "OTHER"],
+    // The WAN connection carries a comma-separated list of full LAN/SSID paths
+    // in X_CMCC_LanInterface (verified by reading back a value saved in the
+    // device web UI: LANEthernetInterfaceConfig.3,WLANConfiguration.3,7).
+    references: Some(ReferenceEncoding::FullPathsComma),
     wan: WanContract {
         service: services(connection("X_CMCC_ServiceList")),
         vlan: signed(connection("X_CMCC_VLANIDMark")),
-        enabled: Some(boolean(connection("Enable"))),
+        // Enable is written by the activation step, like every other CM
+        // contract; declaring it here would duplicate the activation value.
+        enabled: None,
         priority: signed(connection("X_CMCC_802-1pMark")),
-        binding: None,
+        binding: Some(reference(connection("X_CMCC_LanInterface"))),
         cloud_cpe: None,
     },
     wlan: WlanContract {
         // Observed on hardware: X_CMCC_RFBand=0 on WLANConfiguration 1..4 and 1
-        // on 5. Instance 1 is the primary 2.4 GHz SSID and 3 the guest SSID;
-        // 2 is the CMCC mesh GUIDE-LINK and 4 the vendor QLINK SSID, so neither
-        // is exposed as a provisioning slot. 5 GHz exposes only instance 5.
-        radio_slots: Some([[Some(1), Some(3), None, None], [Some(5), None, None, None]]),
-        wpa2_beacon: "WPA2",
-        wpa_wpa2_beacon: "WPA/WPA2",
-        nat_writable_exception: false,
-        passphrase_fallback: false,
-        radio_enabled: "RadioEnabled",
-        advertisement: "BeaconAdvertisementEnabled",
+        // on 5. Instances 2 and 4 are CMCC's mesh GUIDE-LINK and QLINK SSIDs;
+        // they are reserved. The remaining slots use 1, 3 and 5, and further
+        // slots map to instances created with AddObject (verified on hardware:
+        // AddObject returned instance 6). This keeps all eight slots usable
+        // without ever overwriting a vendor-owned SSID.
+        radio_slots: Some([
+            [Some(1), Some(3), Some(6), Some(7)],
+            [Some(5), Some(8), None, None],
+        ]),
         // This firmware rejects "None" here; an open SSID reports OpenSystem.
-        open_authentication: "OpenSystem",
+        security: TR181_OPEN_SYSTEM_SECURITY,
         // 2 is CMCC's mesh GUIDE-LINK and 4 its QLINK SSID; both belong to the
         // vendor feature set, not to business provisioning.
         reserved_instances: &[2, 4],
+        ..TR181_WLAN
     },
     capability_groups: Capabilities {
         wan: Support::Supported,
         wlan: Support::Supported,
-        binding: Support::Unsupported,
+        binding: Support::Supported,
     },
     requirements: OperationRequirements {
         // The management TR069 connection and the business connections share
@@ -90,17 +96,24 @@ mod tests {
         assert_eq!(CONTRACT.wan.vlan.kind, ValueKind::Int);
         assert_eq!(CONTRACT.wan.priority.name, "X_CMCC_802-1pMark");
         assert_eq!(CONTRACT.wan.priority.kind, ValueKind::Int);
-        let enabled = CONTRACT.wan.enabled.unwrap();
-        assert_eq!(enabled.name, "Enable");
-        assert_eq!(enabled.readback, ReadbackRule::Boolean);
+        // Enable belongs to the activation step, not to the WAN plan.
+        assert!(CONTRACT.wan.enabled.is_none());
     }
 
     #[test]
     fn wifi_switches_and_beacon_spellings_match_the_data_model() {
         assert_eq!(CONTRACT.wlan.radio_enabled, "RadioEnabled");
         assert_eq!(CONTRACT.wlan.advertisement, "BeaconAdvertisementEnabled");
-        assert_eq!(CONTRACT.wlan.wpa2_beacon, "WPA2");
-        assert_eq!(CONTRACT.wlan.wpa_wpa2_beacon, "WPA/WPA2");
+        let beacon = |mode| {
+            CONTRACT
+                .wlan
+                .security
+                .iter()
+                .find(|s| s.mode == mode)
+                .map(|s| s.beacon)
+        };
+        assert_eq!(beacon(WifiSecurity::Wpa2Psk), Some("WPA2"));
+        assert_eq!(beacon(WifiSecurity::WpaPskWpa2Psk), Some("WPA/WPA2"));
         let parameters = compile_wlan(&intent(2), &CONTRACT, &endpoints(1)).unwrap();
         assert!(parameters
             .iter()
@@ -116,8 +129,8 @@ mod tests {
     #[test]
     fn only_the_primary_and_guest_ssids_are_exposed() {
         let slots = CONTRACT.wlan.radio_slots.unwrap();
-        assert_eq!(slots[0], [Some(1), Some(3), None, None]);
-        assert_eq!(slots[1], [Some(5), None, None, None]);
+        assert_eq!(slots[0], [Some(1), Some(3), Some(6), Some(7)]);
+        assert_eq!(slots[1], [Some(5), Some(8), None, None]);
         // Mesh GUIDE-LINK (2) and QLINK (4) stay with the firmware.
         assert_eq!(CONTRACT.wlan.reserved_instances, &[2, 4]);
     }
@@ -140,12 +153,44 @@ mod tests {
     }
 
     #[test]
-    fn wan_is_writable_but_binding_stays_closed() {
+    fn binding_writes_full_endpoint_paths() {
+        use crate::cwmp::compiler::compile_binding;
+        use crate::cwmp::path::{ConnectionKind, WanObjects};
+        use crate::provisioning::model::BindingIntent;
+
+        let mut map = EndpointMap::default();
+        map.0.insert(
+            EndpointRef::Lan(3),
+            "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.3".into(),
+        );
+        map.0
+            .insert(EndpointRef::Ssid { radio: 2, slot: 2 }, format!("{WLAN}3"));
+        let intent = BindingIntent {
+            endpoints: vec![EndpointRef::Lan(3), EndpointRef::Ssid { radio: 2, slot: 2 }],
+        };
+        let objects = WanObjects {
+            parent: 3,
+            connection: 1,
+            kind: ConnectionKind::Ip,
+        };
+        let plan = compile_binding(&intent, &CONTRACT, &objects, &map).unwrap();
+        assert_eq!(plan.parameters.len(), 1);
+        assert!(plan.parameters[0]
+            .name
+            .ends_with("WANConnectionDevice.3.WANIPConnection.1.X_CMCC_LanInterface"));
+        assert_eq!(
+            plan.parameters[0].value,
+            "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.3,InternetGatewayDevice.LANDevice.1.WLANConfiguration.3"
+        );
+    }
+
+    #[test]
+    fn wan_and_binding_are_writable() {
         assert!(CONTRACT.writes_verified);
         assert_eq!(CONTRACT.capability_groups.wan, Support::Supported);
         assert_eq!(CONTRACT.capability_groups.wlan, Support::Supported);
-        assert_eq!(CONTRACT.capability_groups.binding, Support::Unsupported);
-        assert!(CONTRACT.wan.binding.is_none());
+        assert_eq!(CONTRACT.capability_groups.binding, Support::Supported);
+        assert_eq!(CONTRACT.wan.binding.unwrap().name, "X_CMCC_LanInterface");
         assert!(!CONTRACT.requirements.disable_wan_before_write);
     }
 }

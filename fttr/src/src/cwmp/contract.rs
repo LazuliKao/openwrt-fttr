@@ -115,6 +115,33 @@ impl WanContract {
     }
 }
 
+/// Which TR-069 parameter group carries the authentication/encryption pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecurityGroup {
+    /// BeaconType=None: `BasicEncryptionModes` + `BasicAuthenticationMode`.
+    Basic,
+    /// WPA2 / WPA3 / WPA2+WPA3: `IEEE11iEncryptionModes` + `IEEE11iAuthenticationMode`.
+    Ieee11i,
+    /// WPA/WPA2 mixed: the `WPA*` group and the `IEEE11i*` group are both written.
+    WpaAndIeee11i,
+}
+
+/// One encryption mode this model has verified, with the values it expects.
+///
+/// The list is the capability statement: a mode that is absent from it is not
+/// provisioned on this model, and only that WLAN item is blocked.
+#[derive(Clone, Copy, Debug)]
+pub struct WlanSecuritySpec {
+    pub mode: crate::provisioning::model::WifiSecurity,
+    /// BeaconType written for this mode.
+    pub beacon: &'static str,
+    /// Authentication value written to the group named by `group`.
+    pub authentication: &'static str,
+    /// Encryption value written for this mode.
+    pub encryption: &'static str,
+    pub group: SecurityGroup,
+}
+
 /// Parameter names below are part of the contract: firmwares mix TR-098 and
 /// TR-181 naming for the radio and advertisement switches.
 #[derive(Clone, Copy, Debug)]
@@ -123,21 +150,94 @@ pub struct WlanContract {
     /// this firmware does not expose, so a template cannot silently reuse
     /// another SSID's instance (e.g. a mesh guide or vendor quick-link SSID).
     pub radio_slots: Option<[[Option<u32>; 4]; 2]>,
-    pub wpa2_beacon: &'static str,
-    pub wpa_wpa2_beacon: &'static str,
+    /// Encryption modes this model supports, in the order they are offered.
+    pub security: &'static [WlanSecuritySpec],
     pub nat_writable_exception: bool,
     pub passphrase_fallback: bool,
     /// Radio on/off parameter, written as boolean 1 when the SSID is enabled.
     pub radio_enabled: &'static str,
     /// SSID advertisement switch, written only when the intent sets broadcast.
     pub advertisement: &'static str,
-    /// `BasicAuthenticationMode` written for an open SSID; firmwares spell it
-    /// `None` or `OpenSystem`.
-    pub open_authentication: &'static str,
     /// WLANConfiguration instances this firmware reserves for its own features
     /// (mesh onboarding, quick-link). Provisioning never writes or disables them.
     pub reserved_instances: &'static [u32],
 }
+/// TR-098 spellings, used by every contract verified before per-model values
+/// existed. The authentication values are the ones the firmware mapping tables
+/// in V152, HL202 and ZTE expect for each BeaconType.
+pub const TR098_SECURITY: &[WlanSecuritySpec] = &[
+    WlanSecuritySpec {
+        mode: crate::provisioning::model::WifiSecurity::None,
+        beacon: "None",
+        authentication: "None",
+        encryption: "None",
+        group: SecurityGroup::Basic,
+    },
+    WlanSecuritySpec {
+        mode: crate::provisioning::model::WifiSecurity::WpaPskWpa2Psk,
+        beacon: "WPAand11i",
+        authentication: "PSKAuthentication",
+        encryption: "TKIPandAESEncryption",
+        group: SecurityGroup::WpaAndIeee11i,
+    },
+    WlanSecuritySpec {
+        mode: crate::provisioning::model::WifiSecurity::Wpa2Psk,
+        beacon: "11i",
+        authentication: "PSKAuthentication",
+        encryption: "AESEncryption",
+        group: SecurityGroup::Ieee11i,
+    },
+    WlanSecuritySpec {
+        mode: crate::provisioning::model::WifiSecurity::Wpa3Sae,
+        beacon: "WPA3",
+        authentication: "SAEAuthentication",
+        encryption: "AESEncryption",
+        group: SecurityGroup::Ieee11i,
+    },
+    WlanSecuritySpec {
+        mode: crate::provisioning::model::WifiSecurity::Wpa2PskWpa3Sae,
+        beacon: "WPA2/WPA3",
+        authentication: "PSKandSAEAuthentication",
+        encryption: "AESEncryption",
+        group: SecurityGroup::Ieee11i,
+    },
+];
+
+/// TR-181 spellings. Only the BeaconType differs; the authentication and
+/// encryption values are shared with TR-098.
+pub const TR181_SECURITY: &[WlanSecuritySpec] = &[
+    TR098_SECURITY[0],
+    WlanSecuritySpec {
+        beacon: "WPA/WPA2",
+        ..TR098_SECURITY[1]
+    },
+    WlanSecuritySpec {
+        beacon: "WPA2",
+        ..TR098_SECURITY[2]
+    },
+    TR098_SECURITY[3],
+    TR098_SECURITY[4],
+];
+
+/// TR-181 spellings with the open-network authentication ZTE requires: writing
+/// `None` there returns fault 9007.
+pub const TR181_OPEN_SYSTEM_SECURITY: &[WlanSecuritySpec] = &[
+    WlanSecuritySpec {
+        authentication: "OpenSystem",
+        ..TR098_SECURITY[0]
+    },
+    WlanSecuritySpec {
+        beacon: "WPA/WPA2",
+        ..TR098_SECURITY[1]
+    },
+    WlanSecuritySpec {
+        beacon: "WPA2",
+        ..TR098_SECURITY[2]
+    },
+    TR098_SECURITY[3],
+    TR098_SECURITY[4],
+];
+
 /// The layout every FTTR contract verified before per-model slots existed:
 /// four SSIDs on 2.4 GHz (instances 1..4) and four on 5 GHz (instances 5..8).
 pub const TR098_SLOTS: Option<[[Option<u32>; 4]; 2]> = Some([
@@ -147,14 +247,18 @@ pub const TR098_SLOTS: Option<[[Option<u32>; 4]; 2]> = Some([
 /// TR-098 names used by every contract verified before per-model names existed.
 pub const TR098_WLAN: WlanContract = WlanContract {
     radio_slots: TR098_SLOTS,
-    wpa2_beacon: "11i",
-    wpa_wpa2_beacon: "WPAand11i",
+    security: TR098_SECURITY,
     nat_writable_exception: false,
     passphrase_fallback: false,
     radio_enabled: "RadioEnabled",
     advertisement: "BeaconAdvertisementEnabled",
-    open_authentication: "None",
     reserved_instances: &[],
+};
+
+/// The same object with TR-181 BeaconType spellings.
+pub const TR181_WLAN: WlanContract = WlanContract {
+    security: TR181_SECURITY,
+    ..TR098_WLAN
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -186,8 +290,18 @@ impl Contract {
             "wan":self.capability_groups.wan,
             "wlan":self.capability_groups.wlan,
             "binding":self.capability_groups.binding,
-            "combined_services":if self.service_encoding.is_some() {"supported"} else {"unverified"}
+            "combined_services":if self.service_encoding.is_some() {"supported"} else {"unverified"},
+            "wlan_modes":self.wlan_modes(),
         })
+    }
+
+    /// Encryption modes an SSID may use on this contract. A candidate contract
+    /// advertises none because it cannot carry an SSID at all.
+    pub fn wlan_modes(&self) -> Vec<&'static str> {
+        if self.capability_groups.wlan != Support::Supported {
+            return Vec::new();
+        }
+        self.wlan.security.iter().map(|s| s.mode.as_str()).collect()
     }
 }
 

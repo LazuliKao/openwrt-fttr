@@ -65,150 +65,96 @@ pub fn compile_wlan(
             .map(|_| crate::provisioning::model::WifiSecurity::Wpa2Psk)
     });
     if let Some(sec) = security {
-        use crate::provisioning::model::WifiSecurity;
-        match sec {
-            WifiSecurity::None => {
-                add("BeaconType", "None".into(), ParameterKind::String, false);
+        use super::contract::SecurityGroup;
+        let Some(spec) = contract.wlan.security.iter().find(|s| s.mode == sec) else {
+            return Err(format!(
+                "security mode '{sec}' is not supported by contract '{}'",
+                contract.id
+            ));
+        };
+        // Validate the key before emitting anything so a bad intent never
+        // produces a half-populated plan.
+        let key = if spec.group == SecurityGroup::Basic {
+            None
+        } else {
+            let key = intent
+                .key
+                .as_deref()
+                .ok_or_else(|| format!("{sec} key required"))?;
+            if !(8..=63).contains(&key.len()) {
+                return Err(format!("{sec} key must be 8..63 bytes"));
+            }
+            Some(key)
+        };
+        add(
+            "BeaconType",
+            spec.beacon.into(),
+            ParameterKind::String,
+            false,
+        );
+        match spec.group {
+            SecurityGroup::Basic => {
                 add(
                     "BasicEncryptionModes",
-                    "None".into(),
+                    spec.encryption.into(),
                     ParameterKind::String,
                     false,
                 );
                 add(
                     "BasicAuthenticationMode",
-                    contract.wlan.open_authentication.into(),
+                    spec.authentication.into(),
                     ParameterKind::String,
                     false,
                 );
             }
-            WifiSecurity::Wpa2Psk => {
-                let key = intent.key.as_deref().ok_or("WPA2 key required")?;
-                if !(8..=63).contains(&key.len()) {
-                    return Err("WPA2 key must be 8..63 bytes".into());
-                }
-                add(
-                    "BeaconType",
-                    contract.wlan.wpa2_beacon.into(),
-                    ParameterKind::String,
-                    false,
-                );
+            SecurityGroup::Ieee11i => {
                 add(
                     "IEEE11iEncryptionModes",
-                    "AESEncryption".into(),
+                    spec.encryption.into(),
                     ParameterKind::String,
                     false,
                 );
                 add(
                     "IEEE11iAuthenticationMode",
-                    "PSKAuthentication".into(),
+                    spec.authentication.into(),
                     ParameterKind::String,
                     false,
-                );
-                add(
-                    "PreSharedKey.1.KeyPassphrase",
-                    key.into(),
-                    ParameterKind::String,
-                    true,
                 );
             }
-            WifiSecurity::Wpa3Sae => {
-                let key = intent.key.as_deref().ok_or("WPA3 key required")?;
-                if !(8..=63).contains(&key.len()) {
-                    return Err("WPA3 key must be 8..63 bytes".into());
-                }
-                add("BeaconType", "WPA3".into(), ParameterKind::String, false);
-                add(
-                    "IEEE11iEncryptionModes",
-                    "AESEncryption".into(),
-                    ParameterKind::String,
-                    false,
-                );
-                add(
-                    "IEEE11iAuthenticationMode",
-                    "PSKAuthentication".into(),
-                    ParameterKind::String,
-                    false,
-                );
-                add(
-                    "PreSharedKey.1.KeyPassphrase",
-                    key.into(),
-                    ParameterKind::String,
-                    true,
-                );
-            }
-            WifiSecurity::Wpa2PskWpa3Sae => {
-                let key = intent.key.as_deref().ok_or("WPA2/WPA3 key required")?;
-                if !(8..=63).contains(&key.len()) {
-                    return Err("WPA2/WPA3 key must be 8..63 bytes".into());
-                }
-                add(
-                    "BeaconType",
-                    "WPA2/WPA3".into(),
-                    ParameterKind::String,
-                    false,
-                );
-                add(
-                    "IEEE11iEncryptionModes",
-                    "AESEncryption".into(),
-                    ParameterKind::String,
-                    false,
-                );
-                add(
-                    "IEEE11iAuthenticationMode",
-                    "PSKAuthentication".into(),
-                    ParameterKind::String,
-                    false,
-                );
-                add(
-                    "PreSharedKey.1.KeyPassphrase",
-                    key.into(),
-                    ParameterKind::String,
-                    true,
-                );
-            }
-            WifiSecurity::WpaPskWpa2Psk => {
-                let key = intent.key.as_deref().ok_or("WPA/WPA2 key required")?;
-                if !(8..=63).contains(&key.len()) {
-                    return Err("WPA/WPA2 key must be 8..63 bytes".into());
-                }
-                add(
-                    "BeaconType",
-                    contract.wlan.wpa_wpa2_beacon.into(),
-                    ParameterKind::String,
-                    false,
-                );
+            SecurityGroup::WpaAndIeee11i => {
                 add(
                     "WPAEncryptionModes",
-                    "TKIPandAESEncryption".into(),
+                    spec.encryption.into(),
                     ParameterKind::String,
                     false,
                 );
                 add(
                     "WPAAuthenticationMode",
-                    "PSKAuthentication".into(),
+                    spec.authentication.into(),
                     ParameterKind::String,
                     false,
                 );
                 add(
                     "IEEE11iEncryptionModes",
-                    "TKIPandAESEncryption".into(),
+                    spec.encryption.into(),
                     ParameterKind::String,
                     false,
                 );
                 add(
                     "IEEE11iAuthenticationMode",
-                    "PSKAuthentication".into(),
+                    spec.authentication.into(),
                     ParameterKind::String,
                     false,
                 );
-                add(
-                    "PreSharedKey.1.KeyPassphrase",
-                    key.into(),
-                    ParameterKind::String,
-                    true,
-                );
             }
+        }
+        if let Some(key) = key {
+            add(
+                "PreSharedKey.1.KeyPassphrase",
+                key.into(),
+                ParameterKind::String,
+                true,
+            );
         }
     }
     Ok(output)
@@ -373,6 +319,10 @@ pub fn compile_wan(
     let w = contract.wan;
     let mut parameters = Vec::new();
     let mut add = |name: String, value: String, kind| {
+        // A contract field may be reached from more than one intent branch
+        // (service/enable/vlan/priority); CWMP rejects duplicate names, so the
+        // last planned value wins.
+        parameters.retain(|p: &Parameter| p.name != name);
         parameters.push(Parameter {
             name,
             value,
@@ -458,6 +408,125 @@ pub fn compile_wan(
 mod tests {
     #[cfg(any(feature = "device-hl202", feature = "device-hwtc"))]
     use super::*;
+
+    #[cfg(feature = "device-hl202")]
+    fn wlan_intent(
+        security: crate::provisioning::model::WifiSecurity,
+    ) -> crate::provisioning::model::WlanIntent {
+        crate::provisioning::model::WlanIntent {
+            endpoint: crate::provisioning::model::EndpointRef::Ssid { radio: 2, slot: 1 },
+            ssid: "test".into(),
+            enabled: None,
+            broadcast: None,
+            security: Some(security),
+            key: Some("passphrase".into()),
+        }
+    }
+
+    #[cfg(feature = "device-hl202")]
+    fn wlan_endpoints() -> EndpointMap {
+        let mut map = EndpointMap::default();
+        map.0.insert(
+            crate::provisioning::model::EndpointRef::Ssid { radio: 2, slot: 1 },
+            "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1".into(),
+        );
+        map
+    }
+
+    #[cfg(feature = "device-hl202")]
+    fn value(parameters: &[Parameter], name: &str) -> Option<String> {
+        parameters
+            .iter()
+            .find(|p| p.name.ends_with(&format!(".{name}")))
+            .map(|p| p.value.clone())
+    }
+
+    /// Every keyed mode must follow the contract's own mapping; the WPA3 pair
+    /// previously wrote PSKAuthentication, which HL202 turns into WPA-PSK.
+    #[cfg(feature = "device-hl202")]
+    #[test]
+    fn security_matrix_follows_the_contract() {
+        use crate::provisioning::model::WifiSecurity;
+        let c = super::super::registry::lookup("hl202-cu").unwrap();
+        let map = wlan_endpoints();
+        for (mode, beacon, auth, encrypt) in [
+            (
+                WifiSecurity::Wpa2Psk,
+                "WPA2",
+                "PSKAuthentication",
+                "AESEncryption",
+            ),
+            (
+                WifiSecurity::Wpa3Sae,
+                "WPA3",
+                "SAEAuthentication",
+                "AESEncryption",
+            ),
+            (
+                WifiSecurity::Wpa2PskWpa3Sae,
+                "WPA2/WPA3",
+                "PSKandSAEAuthentication",
+                "AESEncryption",
+            ),
+            (
+                WifiSecurity::WpaPskWpa2Psk,
+                "WPA/WPA2",
+                "PSKAuthentication",
+                "TKIPandAESEncryption",
+            ),
+        ] {
+            let plan = compile_wlan(&wlan_intent(mode), c, &map).unwrap();
+            assert_eq!(
+                value(&plan, "BeaconType").as_deref(),
+                Some(beacon),
+                "{mode}"
+            );
+            assert_eq!(
+                value(&plan, "IEEE11iAuthenticationMode").as_deref(),
+                Some(auth),
+                "{mode}"
+            );
+            assert_eq!(
+                value(&plan, "IEEE11iEncryptionModes").as_deref(),
+                Some(encrypt),
+                "{mode}"
+            );
+        }
+    }
+
+    /// A mode absent from the contract is refused by name, so the status line
+    /// tells the operator which value and which model disagreed.
+    #[cfg(feature = "device-hl202")]
+    #[test]
+    fn unsupported_security_names_the_mode_and_contract() {
+        use crate::provisioning::model::WifiSecurity;
+        const ONLY_WPA2: &[super::super::contract::WlanSecuritySpec] =
+            &[super::super::contract::TR098_SECURITY[2]];
+        let mut c = *super::super::registry::lookup("hl202-cu").unwrap();
+        c.wlan.security = ONLY_WPA2;
+        let err = match compile_wlan(&wlan_intent(WifiSecurity::Wpa3Sae), &c, &wlan_endpoints()) {
+            Ok(_) => panic!("unsupported mode must not compile"),
+            Err(err) => err,
+        };
+        assert!(err.contains("wpa3-sae"), "{err}");
+        assert!(err.contains("hl202-cu"), "{err}");
+    }
+
+    #[cfg(feature = "device-hl202")]
+    #[test]
+    fn capabilities_publish_the_supported_modes() {
+        let c = super::super::registry::lookup("hl202-cu").unwrap();
+        assert_eq!(
+            c.capabilities()["wlan_modes"],
+            serde_json::json!([
+                "none",
+                "wpa-psk/wpa2-psk",
+                "wpa2-psk",
+                "wpa3-sae",
+                "wpa2-psk/wpa3-sae"
+            ])
+        );
+    }
     #[cfg(feature = "device-hwtc")]
     #[test]
     fn v152_binding_switches_use_actual_instances_and_clear_unselected_ports() {
