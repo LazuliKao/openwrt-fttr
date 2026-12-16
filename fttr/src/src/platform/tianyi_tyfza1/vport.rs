@@ -1,12 +1,6 @@
-//! Per-ONU double-tagged 802.1Q VPORT subinterfaces over native `fttr0`.
-//!
-//! Cane 2.5G FPGA bridges each ONU slot `s` (`0..=15`) using:
-//! - Outer 802.1Q S-TAG = `256 + s` (`0x8100`, matching GEM-ID `256 + s`),
-//! - Inner 802.1Q C-TAG = `43` (`0x8100`), exposed as Linux netdev `fttr{s+1}`.
-//!
-//! Naming the inner business netdev `fttr1..fttr16` keeps 100% wire parity with
-//! Cane FPGA while integrating seamlessly with `openwrt-fttr`'s downstream
-//! bridge manager (`br-lan`), `PortGate` carrier gating, and LuCI port tables.
+//! Per-ONU 802.1Q interfaces over `fttr0`. UMM1001M uses a single
+//! GEM tag (256 + slot), Pango uses 319 - slot and Cane Gen2 adds
+//! an inner C-TAG 43 below the GEM tag. All expose `fttr1..fttr16`.
 use super::{
     fpga::{self, FpgaGeneration},
     RESOURCES,
@@ -87,9 +81,8 @@ pub const fn pango_vid(slot: u8) -> u16 {
 fn expected_inner_binding(slot: u8, generation: FpgaGeneration) -> (String, u16) {
     match generation {
         FpgaGeneration::PangoGen1 => (NNI_IFACE.to_string(), pango_vid(slot)),
-        FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic => {
-            (outer_iface_name(slot), INNER_CTAG_VID)
-        }
+        FpgaGeneration::Umm1001mAsic => (NNI_IFACE.to_string(), outer_vid(slot)),
+        FpgaGeneration::CaneGen2 => (outer_iface_name(slot), INNER_CTAG_VID),
     }
 }
 
@@ -346,6 +339,22 @@ fn is_fttrd_owned_vport(iface: &str) -> bool {
         .is_ok_and(|alias| alias.trim() == PORT_ALIAS)
 }
 
+fn remove_legacy_outer(outer: &str, vid: u16) -> io::Result<()> {
+    let vlan = read_proc_vlan_or_conflict(outer, NNI_IFACE, vid)?;
+    let sys = format!("/sys/class/net/{outer}");
+    let alias = fs::read_to_string(format!("{sys}/ifalias"))?;
+    if !matching_proc_vlan(&vlan, outer, NNI_IFACE, vid) || !alias.trim().is_empty() {
+        return Err(io::Error::other(format!("unexpected GEM interface {outer}")));
+    }
+    for entry in fs::read_dir(sys)? {
+        let name = entry?.file_name();
+        if name == "master" || name.as_encoded_bytes().starts_with(b"upper_") {
+            return Err(io::Error::other(format!("shared GEM interface {outer}")));
+        }
+    }
+    run_ip_link(&["del", outer])
+}
+
 pub(super) fn is_downstream_port(iface: &str, number: u8) -> bool {
     let Some(slot) = number.checked_sub(1) else {
         return false;
@@ -360,6 +369,7 @@ pub(super) fn is_downstream_port(iface: &str, number: u8) -> bool {
 /// Ensures `fttr1..fttr16` exist over `fttr0` using the active FPGA generation's
 /// 802.1Q VLAN layout, leaving `fttr1..fttr16` administratively DOWN until
 /// `PortGate` verifies OMCI:
+/// - UMM1001M ASIC: single-tagged `fttr0` VID `256..=271`.
 /// - Cane Gen2 (`0x24022300+`): double-tagged `fttr0.{256..271}` + C-TAG `43`.
 /// - Pango P2GL Gen1 (`0x23xxxxxx`): single-tagged `fttr0` VID `319..=304`.
 pub fn prepare_ports(stopping: &AtomicBool, generation: FpgaGeneration) -> io::Result<()> {
@@ -378,10 +388,7 @@ pub fn prepare_ports(stopping: &AtomicBool, generation: FpgaGeneration) -> io::R
         let expected_vid_str = expected_vid.to_string();
         let outer = outer_iface_name(entry.onu_id);
 
-        if matches!(
-            generation,
-            FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic
-        ) {
+        if generation == FpgaGeneration::CaneGen2 {
             let svid_num = outer_vid(entry.onu_id);
             let svid = svid_num.to_string();
             let outer_sys = format!("/sys/class/net/{outer}");
@@ -406,10 +413,15 @@ pub fn prepare_ports(stopping: &AtomicBool, generation: FpgaGeneration) -> io::R
         if Path::new(&inner_sys).exists() {
             if verify_existing_inner(inner, &expected_parent, expected_vid).is_err() {
                 if is_fttrd_owned_vport(inner) {
-                    // Replace a stale fttrd-owned VPORT left over from a different
-                    // FPGA generation (e.g. Gen2 double-tag -> Gen1 single-tag).
+                    // An in-place upgrade can leave an owned C-TAG on the
+                    // GEM VLAN we now need as fttrN. Preserve shared parents.
+                    let legacy = generation == FpgaGeneration::Umm1001mAsic
+                        && verify_existing_inner(inner, &outer, INNER_CTAG_VID).is_ok();
                     let _ = run_ip_link(&["set", inner, "down"]);
                     run_ip_link(&["del", inner])?;
+                    if legacy {
+                        remove_legacy_outer(&outer, outer_vid(entry.onu_id))?;
+                    }
                 } else {
                     verify_existing_inner(inner, &expected_parent, expected_vid)?;
                 }
@@ -505,10 +517,7 @@ pub fn remove_ports() -> io::Result<()> {
             deleted.push(iface);
         }
     }
-    if matches!(
-        generation,
-        FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic
-    ) {
+    if generation == FpgaGeneration::CaneGen2 {
         for entry in RESOURCES.allocations {
             if entry.interface.is_none() {
                 continue;
@@ -533,6 +542,27 @@ pub fn remove_ports() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vlan_layout_by_generation() {
+        use FpgaGeneration::{CaneGen2, PangoGen1, Umm1001mAsic};
+
+        for slot in 0..16 {
+            let vid = 256 + u16::from(slot);
+            assert_eq!(
+                expected_inner_binding(slot, Umm1001mAsic),
+                (NNI_IFACE.to_string(), vid)
+            );
+            assert_eq!(
+                expected_inner_binding(slot, PangoGen1),
+                (NNI_IFACE.to_string(), 319 - u16::from(slot))
+            );
+            assert_eq!(
+                expected_inner_binding(slot, CaneGen2),
+                (outer_iface_name(slot), 43)
+            );
+        }
+    }
 
     #[test]
     fn outer_vlan_naming_matches_cane_gem_ids() {
