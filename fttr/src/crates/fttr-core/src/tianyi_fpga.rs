@@ -1413,8 +1413,11 @@ impl<B: CaneBus> CaneOlt<B> {
             }
         }
 
-        // Enable Mode 0x1b OMCI framer active bit after indirect SRAM clear.
-        self.bus.write_reg(REG_OMCI_MODE, 0x1b)?;
+        // UMM1001M receives no OMCI replies with the Gen2 downstream
+        // format bit set. Keep the 0x13 framing selected above on ASIC.
+        if !is_asic {
+            self.bus.write_reg(REG_OMCI_MODE, 0x1b)?;
+        }
 
         // Flush clear-on-read counter banks.
         for range in [
@@ -2135,7 +2138,7 @@ pub(crate) mod tests {
 
         olt.init_gpon_mac_and_omci(false).unwrap();
         assert_eq!(olt.read_reg(REG_GPON_DBA_UNLOCK).unwrap(), 0);
-        assert_eq!(olt.read_reg(REG_OMCI_MODE).unwrap(), 0x1b);
+        assert_eq!(olt.read_reg(REG_OMCI_MODE).unwrap(), 0x13);
         assert_eq!(olt.read_reg(REG_GPON_INTR_CLR).unwrap(), 0x0000_0025);
         assert_eq!(olt.read_reg(REG_LED_CTRL).unwrap(), LED_IDLE);
         assert!(!olt.is_tx_enabled().unwrap());
