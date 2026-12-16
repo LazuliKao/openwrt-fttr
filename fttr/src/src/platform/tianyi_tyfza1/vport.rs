@@ -344,7 +344,9 @@ fn remove_legacy_outer(outer: &str, vid: u16) -> io::Result<()> {
     let sys = format!("/sys/class/net/{outer}");
     let alias = fs::read_to_string(format!("{sys}/ifalias"))?;
     if !matching_proc_vlan(&vlan, outer, NNI_IFACE, vid) || !alias.trim().is_empty() {
-        return Err(io::Error::other(format!("unexpected GEM interface {outer}")));
+        return Err(io::Error::other(format!(
+            "unexpected GEM interface {outer}"
+        )));
     }
     for entry in fs::read_dir(sys)? {
         let name = entry?.file_name();
