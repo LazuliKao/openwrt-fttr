@@ -49,6 +49,15 @@ const BITSTREAM_FILE_CANDIDATES: &[&str] = &[
 ];
 const FACTORY_FPGA_OFFSET: u64 = 0x10000;
 const FACTORY_FPGA_MAX_BYTES: u64 = 0x7e0000;
+const SQFSCAT_STDERR_CAP: u64 = 4096;
+const SQFSCAT_CANDIDATES: &[(&str, &[&str])] = &[
+    ("sqfscat", &["-da", "4", "-fr", "4"]),
+    ("/usr/sbin/sqfscat", &["-da", "4", "-fr", "4"]),
+    ("/usr/bin/sqfscat", &["-da", "4", "-fr", "4"]),
+    ("unsquashfs", &["-cat", "-da", "4", "-fr", "4"]),
+    ("/usr/sbin/unsquashfs", &["-cat", "-da", "4", "-fr", "4"]),
+    ("/usr/bin/unsquashfs", &["-cat", "-da", "4", "-fr", "4"]),
+];
 const STATUS_SAMPLE_ACTIVE_INTERVAL: Duration = Duration::from_secs(2);
 const STATUS_SAMPLE_IDLE_INTERVAL: Duration = Duration::from_secs(5);
 const STATUS_MAX_AGE: Duration = Duration::from_secs(12);
@@ -340,59 +349,97 @@ fn ensure_bitstream_loaded(dev: &mut CaneDevice) -> io::Result<()> {
     // Stock Tianyi TYFZA1 stores either a SquashFS 4.0 + XZ image (`hsqs`) containing
     // `top.bin` or a raw bitstream starting at `FACTORY_FPGA_OFFSET`.
     if let Some(ubi_path) = find_ubi_volume_by_name("factory") {
-        let mut file = fs::File::open(&ubi_path)?;
-        file.seek(SeekFrom::Start(FACTORY_FPGA_OFFSET))?;
-        let mut superblock = [0u8; 96];
-        if file.read_exact(&mut superblock).is_ok() {
-            if let Some(sq_bytes) = parse_squashfs_image_bytes(&superblock) {
-                println!(
-                    "[*] Extracting Cane FPGA bitstream (top.bin) from SquashFS at {} (+0x{:x}, {} bytes)...",
-                    ubi_path.display(),
-                    FACTORY_FPGA_OFFSET,
-                    sq_bytes
-                );
-                let end =
-                    load_bitstream_from_factory_squashfs(dev, &mut file, &superblock, sq_bytes)?;
-                if is_valid_version(end.fpga_version) {
-                    println!(
-                        "[+] Cane FPGA loaded {} bytes from factory SquashFS (version 0x{:08x}).",
-                        end.bytes_loaded, end.fpga_version
-                    );
-                    return Ok(());
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+        let mut file = fs::File::open(&ubi_path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "unable to open factory UBI volume {}: {err}",
+                    ubi_path.display()
+                ),
+            )
+        })?;
+        file.seek(SeekFrom::Start(FACTORY_FPGA_OFFSET))
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
                     format!(
-                        "Cane FPGA version invalid after loading factory SquashFS: 0x{:08x}",
-                        end.fpga_version
+                        "unable to seek factory UBI volume {} to +0x{FACTORY_FPGA_OFFSET:x}: {err}",
+                        ubi_path.display()
                     ),
-                ));
-            }
-            if superblock[..16].iter().any(|&b| b != 0xff && b != 0x00) {
-                file.seek(SeekFrom::Start(FACTORY_FPGA_OFFSET))?;
+                )
+            })?;
+        let mut superblock = [0u8; 96];
+        file.read_exact(&mut superblock).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "unable to read factory UBI volume {} at +0x{FACTORY_FPGA_OFFSET:x}: {err}",
+                    ubi_path.display()
+                ),
+            )
+        })?;
+        if let Some(sq_bytes) = parse_squashfs_image_bytes(&superblock) {
+            println!(
+                "[*] Extracting Cane FPGA bitstream (top.bin) from SquashFS at {} (+0x{:x}, {} bytes)...",
+                ubi_path.display(),
+                FACTORY_FPGA_OFFSET,
+                sq_bytes
+            );
+            let end = load_bitstream_from_factory_squashfs(dev, &mut file, &superblock, sq_bytes)?;
+            if is_valid_version(end.fpga_version) {
                 println!(
-                    "[*] Loading raw Cane FPGA bitstream from {} (+0x{:x})...",
-                    ubi_path.display(),
-                    FACTORY_FPGA_OFFSET
+                    "[+] Cane FPGA loaded {} bytes from factory SquashFS (version 0x{:08x}).",
+                    end.bytes_loaded, end.fpga_version
                 );
-                let mut limited = file.take(FACTORY_FPGA_MAX_BYTES);
-                let end = dev.load_bitstream_from_reader(&mut limited, false)?;
-                if is_valid_version(end.fpga_version) {
-                    println!(
-                        "[+] Cane FPGA loaded {} bytes from factory UBI (version 0x{:08x}).",
-                        end.bytes_loaded, end.fpga_version
-                    );
-                    return Ok(());
-                }
+                return Ok(());
             }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Cane FPGA version invalid after loading factory SquashFS: 0x{:08x}",
+                    end.fpga_version
+                ),
+            ));
         }
+        if superblock[..16].iter().any(|&b| b != 0xff && b != 0x00) {
+            file.seek(SeekFrom::Start(FACTORY_FPGA_OFFSET))?;
+            println!(
+                "[*] Loading raw Cane FPGA bitstream from {} (+0x{:x})...",
+                ubi_path.display(),
+                FACTORY_FPGA_OFFSET
+            );
+            let mut limited = file.take(FACTORY_FPGA_MAX_BYTES);
+            let end = dev.load_bitstream_from_reader(&mut limited, false)?;
+            if is_valid_version(end.fpga_version) {
+                println!(
+                    "[+] Cane FPGA loaded {} bytes from factory UBI (version 0x{:08x}).",
+                    end.bytes_loaded, end.fpga_version
+                );
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Cane FPGA version invalid after loading raw factory UBI bitstream: 0x{:08x}",
+                    end.fpga_version
+                ),
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "factory UBI volume {} (+0x{:x}) contains no SquashFS image or raw Cane FPGA bitstream; place a bitstream at /lib/firmware/cane-top.bin",
+                ubi_path.display(),
+                FACTORY_FPGA_OFFSET
+            ),
+        ));
     }
 
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "Cane FPGA not loaded (flags=0x{:x}, ver=0x{:08x}) and no bitstream found",
-            st.flags, st.fpga_version
+            "Cane FPGA not loaded (flags=0x{:x}, ver=0x{:08x}): no bitstream file in {:?} and no UBI volume named \"factory\" detected",
+            st.flags, st.fpga_version, BITSTREAM_FILE_CANDIDATES
         ),
     ))
 }
@@ -455,14 +502,126 @@ fn create_private_staging_file(
     ))
 }
 
+fn format_stderr_summary(bytes: &[u8]) -> String {
+    let joined: String = String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    const MAX_CHARS: usize = 320;
+    if joined.chars().count() <= MAX_CHARS {
+        joined
+    } else {
+        let mut truncated: String = joined.chars().take(MAX_CHARS).collect();
+        truncated.push_str("...");
+        truncated
+    }
+}
+
+fn extract_bitstream_with_candidates(
+    staged_path: &Path,
+    candidates: &[(&str, &[&str])],
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    use std::process::{Command, Stdio};
+
+    let mut spawned = None;
+    for &(program, args) in candidates {
+        match Command::new(program)
+            .args(args)
+            .arg(staged_path)
+            .arg("top.bin")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => {
+                spawned = Some((program, child));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("failed spawning {program} to extract top.bin: {err}"),
+                ));
+            }
+        }
+    }
+
+    let (program, mut child) = spawned.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "neither sqfscat nor unsquashfs was found (checked PATH, /usr/sbin, /usr/bin); install package squashfs-tools-unsquashfs or place the Cane FPGA bitstream at /lib/firmware/cane-top.bin",
+        )
+    })?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other(format!("{program} stdout pipe unavailable")))?;
+    let stderr = child.stderr.take();
+
+    let mut bitstream = Vec::with_capacity((max_bytes.min(4 * 1024 * 1024)) as usize);
+    let mut stderr_buf = Vec::new();
+    let read_res = thread::scope(|scope| {
+        let stderr_reader = stderr.map(|err_pipe| {
+            scope.spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err_pipe.take(SQFSCAT_STDERR_CAP).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let out_res = stdout.take(max_bytes + 1).read_to_end(&mut bitstream);
+        if let Some(handle) = stderr_reader {
+            if let Ok(buf) = handle.join() {
+                stderr_buf = buf;
+            }
+        }
+        out_res
+    });
+
+    let status = child.wait()?;
+    read_res?;
+
+    let stderr_summary = format_stderr_summary(&stderr_buf);
+    if !status.success() {
+        let detail = if stderr_summary.is_empty() {
+            String::new()
+        } else {
+            format!(": {stderr_summary}")
+        };
+        return Err(io::Error::other(format!(
+            "{program} failed extracting top.bin from factory SquashFS ({status}){detail}"
+        )));
+    }
+    if bitstream.is_empty() {
+        let detail = if stderr_summary.is_empty() {
+            String::new()
+        } else {
+            format!(" ({stderr_summary})")
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{program} extracted empty top.bin from factory SquashFS{detail}"),
+        ));
+    }
+    if bitstream.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("extracted top.bin exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(bitstream)
+}
+
 fn load_bitstream_from_factory_squashfs(
     dev: &mut CaneDevice,
     ubi_file: &mut fs::File,
     superblock: &[u8; 96],
     sq_bytes: u64,
 ) -> io::Result<super::fpga::CaneFpgaLoadEnd> {
-    use std::process::{Command, Stdio};
-
     let (mut out, staged) =
         create_private_staging_file(Path::new(ipc::RUNTIME_DIR), "cane-factory", ".sqsh")?;
 
@@ -472,53 +631,11 @@ fn load_bitstream_from_factory_squashfs(
     out.flush()?;
     drop(out);
 
-    let mut child = Command::new("sqfscat")
-        .args(["-da", "4", "-fr", "4"])
-        .arg(&staged.path)
-        .arg("top.bin")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .or_else(|_| {
-            Command::new("/usr/sbin/sqfscat")
-                .args(["-da", "4", "-fr", "4"])
-                .arg(&staged.path)
-                .arg("top.bin")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-        })?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("sqfscat stdout pipe unavailable"))?;
-    let mut bitstream = Vec::with_capacity(4 * 1024 * 1024);
-    let read_res = stdout
-        .take(FACTORY_FPGA_MAX_BYTES + 1)
-        .read_to_end(&mut bitstream);
-    let status = child.wait()?;
-    read_res?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "sqfscat failed extracting top.bin (status {status})"
-        )));
-    }
-    if bitstream.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "sqfscat extracted empty top.bin from factory SquashFS",
-        ));
-    }
-    if bitstream.len() as u64 > FACTORY_FPGA_MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "extracted top.bin exceeds maximum allowed size ({} bytes)",
-                FACTORY_FPGA_MAX_BYTES
-            ),
-        ));
-    }
+    let bitstream = extract_bitstream_with_candidates(
+        &staged.path,
+        SQFSCAT_CANDIDATES,
+        FACTORY_FPGA_MAX_BYTES,
+    )?;
     let mut cursor = io::Cursor::new(&bitstream);
     dev.load_bitstream_from_reader(&mut cursor, false)
 }
@@ -2029,5 +2146,43 @@ mod tests {
         };
         assert!(!staged_path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_sqfscat_reports_actionable_package_hint() {
+        let missing = &[
+            ("/nonexistent/sqfscat", &["-da", "4"][..]),
+            ("/nonexistent/unsquashfs", &["-cat"][..]),
+        ];
+        let err = extract_bitstream_with_candidates(Path::new("/tmp/dummy.sqsh"), missing, 1024)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let msg = err.to_string();
+        assert!(msg.contains("squashfs-tools-unsquashfs"), "{msg}");
+        assert!(msg.contains("/lib/firmware/cane-top.bin"), "{msg}");
+    }
+
+    #[test]
+    fn sqfscat_fallback_succeeds_and_failure_surfaces_stderr() {
+        let fallback = &[
+            ("/nonexistent/sqfscat", &[][..]),
+            ("/bin/sh", &["-c", "printf 'CANE'", "--"][..]),
+        ];
+        let data = extract_bitstream_with_candidates(Path::new("/tmp/dummy.sqsh"), fallback, 1024)
+            .unwrap();
+        assert_eq!(data, b"CANE");
+
+        let failing = &[(
+            "/bin/sh",
+            &[
+                "-c",
+                "echo 'top.bin: not found in archive' >&2; exit 1",
+                "--",
+            ][..],
+        )];
+        let err = extract_bitstream_with_candidates(Path::new("/tmp/dummy.sqsh"), failing, 1024)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("top.bin: not found in archive"), "{msg}");
     }
 }

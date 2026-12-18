@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=openwrt-fttr
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 PKG_LICENSE:=Apache-2.0
 PKG_URL:=https://github.com/LazuliKao/openwrt-fttr/tree/main/fttr
 
@@ -18,7 +18,7 @@ define Package/openwrt-fttr
   CATEGORY:=Network
   SUBMENU:=PON
   TITLE:=OpenWrt FTTR controller and device management tools
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +FTTR_PLATFORM_H3C_HM2004_DU:kmod-h3c-fmcs +FTTR_PLATFORM_FIBERHOME_AN4475_G2:kmod-fiberhome-fsl +FTTR_PLATFORM_FIBERHOME_AN4475_G2:ip-full +FTTR_PLATFORM_TIANYI_TYFZA1:kmod-tyfza1-cane-fpga +FTTR_PLATFORM_TIANYI_TYFZA1:ip-full +libuci +uci +ubus +firewall4 +dnsmasq
+  DEPENDS:=$(RUST_ARCH_DEPENDS) +FTTR_PLATFORM_H3C_HM2004_DU:kmod-h3c-fmcs +FTTR_PLATFORM_FIBERHOME_AN4475_G2:kmod-fiberhome-fsl +FTTR_PLATFORM_FIBERHOME_AN4475_G2:ip-full +FTTR_PLATFORM_TIANYI_TYFZA1:kmod-tyfza1-cane-fpga +FTTR_PLATFORM_TIANYI_TYFZA1:ip-full +FTTR_PLATFORM_TIANYI_TYFZA1:squashfs-tools-unsquashfs +libuci +uci +ubus +firewall4 +dnsmasq
 endef
 
 define Package/openwrt-fttr/description
