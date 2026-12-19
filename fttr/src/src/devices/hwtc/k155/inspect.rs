@@ -5,7 +5,6 @@
 //! memory or persisted.
 use crate::smartlink::{
     framing::Address,
-    service::{global_registry, now_secs, RegistryRpcClient},
     rpc::{
         call_get_all_wlan_basic_cfg, call_get_device_info, get_device_capability_request,
         get_protocol_capability_request, get_slave_ethernet_config_inst_request,
@@ -13,6 +12,7 @@ use crate::smartlink::{
         parse_simple_xml_response, parse_slave_ethernet_config_inst_response,
         parse_slave_ethernet_config_response, SmartLinkRpc,
     },
+    service::{global_registry, now_secs, RegistryRpcClient},
 };
 use fttr_api::{
     SubGatewayCapabilityField, SubGatewayDeviceInfo, SubGatewayEthernetPort,

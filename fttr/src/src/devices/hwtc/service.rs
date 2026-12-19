@@ -64,11 +64,7 @@ pub(super) fn configure_profile(
     Ok(())
 }
 
-fn verify_equipment_id(
-    session: &mut OmciSession,
-    expected: &[u8],
-    label: &str,
-) -> io::Result<()> {
+fn verify_equipment_id(session: &mut OmciSession, expected: &[u8], label: &str) -> io::Result<()> {
     let equipment = session.get(257, 0, 0x8000)?;
     let bytes = &equipment.payload[3..23];
     let end = bytes

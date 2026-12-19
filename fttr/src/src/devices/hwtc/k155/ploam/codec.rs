@@ -49,11 +49,7 @@ pub fn fmci_f4_plaintext(peer_f2: &[u8; 16], serial_suffix: [u8; 4]) -> [u8; 16]
 
 /// Validate the authenticated peer F4 for the standard FTTR scene.
 /// Never call this on unverified ciphertext or an unauthenticated plaintext.
-pub fn fmci_verify_peer_f4(
-    peer_f4: &[u8; 16],
-    challenge: [u8; 8],
-    serial_suffix: [u8; 4],
-) -> bool {
+pub fn fmci_verify_peer_f4(peer_f4: &[u8; 16], challenge: [u8; 8], serial_suffix: [u8; 4]) -> bool {
     let expected = u64::from_le_bytes(challenge).wrapping_add(0x1234);
     &peer_f4[..4] == b"CcAa"
         && peer_f4[4..8] == serial_suffix

@@ -2,6 +2,8 @@
 //! independent of TLS transport and XML RPC codecs.
 //! The caller must authenticate and associate the peer before using this codec.
 
+#[cfg(test)]
+use super::framing::Address;
 use super::{
     crc32,
     framing::{Frame, Header, Kind},
@@ -9,8 +11,6 @@ use super::{
     rpc::{word, RPC_HEADER_LEN},
     DISCOVERY_REQUEST,
 };
-#[cfg(test)]
-use super::framing::Address;
 use std::{io, net::Ipv4Addr};
 
 #[cfg(any(test, feature = "smartlink-diagnostics"))]

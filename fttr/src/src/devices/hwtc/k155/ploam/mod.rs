@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 pub(super) mod codec;
 pub(crate) mod manager;
-#[cfg(any(test, all(feature = "diagnostics", feature = "platform-fiberhome-an4475-g2")))]
+#[cfg(any(
+    test,
+    all(feature = "diagnostics", feature = "platform-fiberhome-an4475-g2")
+))]
 mod recy;
 #[cfg(all(feature = "diagnostics", feature = "platform-fiberhome-an4475-g2"))]
 mod recy_probe;

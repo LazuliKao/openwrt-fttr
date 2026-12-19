@@ -33,9 +33,9 @@ pub(crate) fn subgateway_smartlink_query(
     }
     response(jobs.start("subgateway", move || {
         let snapshot = crate::devices::smartlink_inspect(&optical_sn);
-        serde_json::to_value(snapshot).unwrap_or_else(|_| {
-            serde_json::json!({"error": "SmartLink snapshot serialization failed"})
-        })
+        serde_json::to_value(snapshot).unwrap_or_else(
+            |_| serde_json::json!({"error": "SmartLink snapshot serialization failed"}),
+        )
     }))
 }
 

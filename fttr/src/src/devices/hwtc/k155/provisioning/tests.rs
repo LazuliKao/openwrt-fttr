@@ -3,7 +3,9 @@ use super::state::{save_ownership, state_path, OwnedSlot, Ownership};
 use super::verify::{current_plan_covers_expected, SlotInventory, WlanInventory};
 use super::*;
 use crate::domain::WifiSecurity;
-use crate::provisioning::model::{ConnectionRequest, EndpointRef, Item, OpenwrtTargets, WlanIntent};
+use crate::provisioning::model::{
+    ConnectionRequest, EndpointRef, Item, OpenwrtTargets, WlanIntent,
+};
 use crate::provisioning::storage;
 use crate::smartlink::framing::Frame;
 use crate::smartlink::rpc::{
@@ -352,7 +354,8 @@ fn rollback_failure_preserves_pending_and_recovery_converges_up_to_retry_cap() {
     // 1. Set fails AND Rollback fails -> must leave pending=true and return Failure::uncertain
     let mut rpc_rb_fail = MockRpc {
         calls: Vec::new(),
-        handler: Box::new(move |req, action| match action {
+        handler: Box::new(move |req, action| {
+            match action {
             "GetDeviceInfo" => Ok(make_resp(
                 req.header.sequence,
                 action,
@@ -395,6 +398,7 @@ fn rollback_failure_preserves_pending_and_recovery_converges_up_to_retry_cap() {
                 0,
             )),
             other => panic!("unexpected {other}"),
+        }
         }),
     };
     let err = run_with_rpc(&dev, "rev1", true, 1, 1, src, dst, &mut rpc_rb_fail).unwrap_err();
@@ -947,7 +951,10 @@ fn registry_optical_topology_drives_provisioning_run_end_to_end() {
                 "Start" | "SetWlanBaseConfiguration" => make_resp(
                     req.frame.header.sequence,
                     &req.action,
-                    &format!("<{}><NewErrorCode>0</NewErrorCode></{}>", req.action, req.action),
+                    &format!(
+                        "<{}><NewErrorCode>0</NewErrorCode></{}>",
+                        req.action, req.action
+                    ),
                     0,
                 ),
                 "Commit" => {
@@ -1110,17 +1117,21 @@ fn current_plan_covers_expected_rejects_hidden_ssid_and_security_submode_drift()
         .iter()
         .map(|s| build_expected_state(s, &mac_key))
         .collect();
-    assert!(current_plan_covers_expected(&dev_pub, &plan_pub, &inventory, &exp_pub, &mac_key).is_some());
+    assert!(
+        current_plan_covers_expected(&dev_pub, &plan_pub, &inventory, &exp_pub, &mac_key).is_some()
+    );
 
     dev_pub.items[0].wlan_intent.as_mut().unwrap().broadcast = Some(false);
     let plan_hidden = compile_plan(&dev_pub, &inventory, &owned);
-    assert!(current_plan_covers_expected(&dev_pub, &plan_hidden, &inventory, &exp_pub, &mac_key).is_none());
+    assert!(
+        current_plan_covers_expected(&dev_pub, &plan_hidden, &inventory, &exp_pub, &mac_key)
+            .is_none()
+    );
 
     // 2. WPA-PSK/WPA2-PSK vs WPA2-PSK (differs in mix_encryption/mix_auth; identical ieee11i_*, beacon_type="WPAand11i" vs "11i")
     //    and Basic/WPA2 mixed vs Open (`basic_encryption`/`basic_auth` check).
     let mut dev_mixed = test_device("Net2", "Pass12345");
-    dev_mixed.items[0].wlan_intent.as_mut().unwrap().security =
-        Some(WifiSecurity::WpaPskWpa2Psk);
+    dev_mixed.items[0].wlan_intent.as_mut().unwrap().security = Some(WifiSecurity::WpaPskWpa2Psk);
     let plan_mixed = compile_plan(&dev_mixed, &inventory, &owned);
     let exp_mixed: Vec<_> = plan_mixed
         .desired
@@ -1129,7 +1140,14 @@ fn current_plan_covers_expected_rejects_hidden_ssid_and_security_submode_drift()
         .collect();
     let mut exp_modified_mix = exp_mixed.clone();
     exp_modified_mix[0].mix_encryption = "TKIPEncryption".into();
-    assert!(current_plan_covers_expected(&dev_mixed, &plan_mixed, &inventory, &exp_modified_mix, &mac_key).is_none());
+    assert!(current_plan_covers_expected(
+        &dev_mixed,
+        &plan_mixed,
+        &inventory,
+        &exp_modified_mix,
+        &mac_key
+    )
+    .is_none());
 
     let mut dev_open = test_device("OpenNet", "");
     {
@@ -1145,5 +1163,12 @@ fn current_plan_covers_expected_rejects_hidden_ssid_and_security_submode_drift()
         .map(|s| build_expected_state(s, &mac_key))
         .collect();
     exp_open_modified[0].basic_auth = "SharedAuthentication".into();
-    assert!(current_plan_covers_expected(&dev_open, &plan_open, &inventory, &exp_open_modified, &mac_key).is_none());
+    assert!(current_plan_covers_expected(
+        &dev_open,
+        &plan_open,
+        &inventory,
+        &exp_open_modified,
+        &mac_key
+    )
+    .is_none());
 }

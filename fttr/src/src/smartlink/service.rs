@@ -707,8 +707,8 @@ pub fn global_view() -> Value {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::smartlink::parse_mac;
     use crate::smartlink::discovery::{open_raw_discovery_socket, poll_inbound_discovery_frame};
+    use crate::smartlink::parse_mac;
     use std::ffi::CStr;
 
     struct SessionSlotGuard(Arc<AtomicUsize>);

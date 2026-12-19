@@ -43,13 +43,12 @@ impl<M> PrivatePloamManager<M> {
     {
         let entries: Vec<(u8, [u8; 8], u64, M)> = active.into_iter().collect();
         self.sessions.retain(|id, (meta, session)| {
-            entries
-                .iter()
-                .any(|(active_id, _, _, active_meta)| active_id == id && meta_matches(meta, active_meta))
-                && states.get(id).is_some_and(|s| {
-                    s.generation == session.generation
-                        && s.phase != crate::model::BusinessPhase::Offline
-                })
+            entries.iter().any(|(active_id, _, _, active_meta)| {
+                active_id == id && meta_matches(meta, active_meta)
+            }) && states.get(id).is_some_and(|s| {
+                s.generation == session.generation
+                    && s.phase != crate::model::BusinessPhase::Offline
+            })
         });
         for (id, serial, min_generation, meta) in entries {
             let Some(state) = states.get(&id) else {

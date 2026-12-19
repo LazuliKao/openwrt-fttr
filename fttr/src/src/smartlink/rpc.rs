@@ -470,8 +470,8 @@ pub fn call_get_device_info<R: SmartLinkRpc>(
     let resp = rpc
         .call(req, GET_DEVICE_INFO_ACTION)
         .map_err(|e| format!("GetDeviceInfo failed: {e}"))?;
-    let info =
-        parse_device_info_response(&resp).map_err(|e| format!("invalid GetDeviceInfo response: {e}"))?;
+    let info = parse_device_info_response(&resp)
+        .map_err(|e| format!("invalid GetDeviceInfo response: {e}"))?;
     if info.return_code != 0 {
         return Err(format!("GetDeviceInfo returned error {}", info.return_code));
     }
@@ -486,8 +486,7 @@ pub fn call_get_all_wlan_basic_cfg<R: SmartLinkRpc>(
     seq: &mut u32,
     caller: u32,
 ) -> Result<WlanBasicSummary, String> {
-    let req =
-        get_all_wlan_basic_cfg_request(src, dst, *seq, caller).map_err(|e| e.to_string())?;
+    let req = get_all_wlan_basic_cfg_request(src, dst, *seq, caller).map_err(|e| e.to_string())?;
     *seq += 1;
     let resp = rpc
         .call(req, GET_ALL_WLAN_BASIC_CFG_ACTION)
@@ -1305,18 +1304,38 @@ mod tests {
             payload: vec![0; RPC_HEADER_LEN],
         };
         response.payload[12..16].copy_from_slice(&GET_DEVICE_INFO.to_le_bytes());
-        assert!(is_wifi_action_response(&request, &response, GET_DEVICE_INFO_ACTION));
+        assert!(is_wifi_action_response(
+            &request,
+            &response,
+            GET_DEVICE_INFO_ACTION
+        ));
         response.header.sequence += 1;
-        assert!(!is_wifi_action_response(&request, &response, GET_DEVICE_INFO_ACTION));
+        assert!(!is_wifi_action_response(
+            &request,
+            &response,
+            GET_DEVICE_INFO_ACTION
+        ));
         response.header.sequence -= 1;
         // AP wildcard service 3 translates to handler ProcID in response source.service.
         response.header.source.service = 0x408d_63c4;
-        assert!(is_wifi_action_response(&request, &response, GET_DEVICE_INFO_ACTION));
+        assert!(is_wifi_action_response(
+            &request,
+            &response,
+            GET_DEVICE_INFO_ACTION
+        ));
         response.header.source.service = 0;
-        assert!(!is_wifi_action_response(&request, &response, GET_DEVICE_INFO_ACTION));
+        assert!(!is_wifi_action_response(
+            &request,
+            &response,
+            GET_DEVICE_INFO_ACTION
+        ));
         response.header.source = destination;
         response.payload[12] ^= 1;
-        assert!(!is_wifi_action_response(&request, &response, GET_DEVICE_INFO_ACTION));
+        assert!(!is_wifi_action_response(
+            &request,
+            &response,
+            GET_DEVICE_INFO_ACTION
+        ));
     }
 
     #[test]

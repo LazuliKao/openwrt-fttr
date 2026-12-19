@@ -684,9 +684,12 @@ where
 
 pub(crate) async fn observe(device: &Device, _epoch: u64) -> Result<Value, Failure> {
     let device = device.clone();
-    run_bound_rpc(device.optical_sn.clone(), false, "observe", move |client, src, dst| {
-        observe_with_rpc(&device, src, dst, client)
-    })
+    run_bound_rpc(
+        device.optical_sn.clone(),
+        false,
+        "observe",
+        move |client, src, dst| observe_with_rpc(&device, src, dst, client),
+    )
     .await
 }
 
@@ -696,9 +699,12 @@ pub(crate) async fn recover_pending(
     _operation_id: u64,
     _epoch: u64,
 ) -> Result<Value, Failure> {
-    run_bound_rpc(device.optical_sn.clone(), true, "recovery", move |client, src, dst| {
-        recover_with_rpc(&device, apply, client, src, dst)
-    })
+    run_bound_rpc(
+        device.optical_sn.clone(),
+        true,
+        "recovery",
+        move |client, src, dst| recover_with_rpc(&device, apply, client, src, dst),
+    )
     .await
 }
 
@@ -710,9 +716,23 @@ pub(crate) async fn run(
     operation_id: u64,
     _epoch: u64,
 ) -> Result<Value, Failure> {
-    run_bound_rpc(device.optical_sn.clone(), true, "provisioning", move |client, src, dst| {
-        let gen = client.generation();
-        run_with_rpc(&device, &revision, apply, operation_id, gen, src, dst, client)
-    })
+    run_bound_rpc(
+        device.optical_sn.clone(),
+        true,
+        "provisioning",
+        move |client, src, dst| {
+            let gen = client.generation();
+            run_with_rpc(
+                &device,
+                &revision,
+                apply,
+                operation_id,
+                gen,
+                src,
+                dst,
+                client,
+            )
+        },
+    )
     .await
 }

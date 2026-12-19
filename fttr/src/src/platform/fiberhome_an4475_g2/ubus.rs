@@ -1,5 +1,6 @@
 //! AN4475-G2 ubus handlers driven by shared `fttr_api` wire contracts.
 use super::runtime;
+use crate::platform::ubus_common::{self, response};
 use crate::{
     controller::{
         optical_owner::{OpticalClient, OpticalCommand, OpticalReplyExt},
@@ -18,7 +19,6 @@ use std::{
     },
     time::Duration,
 };
-use crate::platform::ubus_common::{self, response};
 
 fn bind<Q: DeserializeOwned + 'static, R: Serialize + 'static>(
     method: &Method<Q, R>,

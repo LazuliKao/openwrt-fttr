@@ -22,9 +22,8 @@ pub(super) fn normalize_mac(value: &str) -> Option<String> {
     if hex.len() != 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let bytes: [u8; 6] = std::array::from_fn(|i| {
-        u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()
-    });
+    let bytes: [u8; 6] =
+        std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap());
     if !crate::net_util::is_unicast_mac(bytes) {
         return None;
     }
