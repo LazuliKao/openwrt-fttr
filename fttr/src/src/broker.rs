@@ -646,6 +646,12 @@ fn lan_publish_allowed(topic: &str, admission: &PeerAdmission, health_topic: &st
         PeerAdmission::Denied(_) => false,
         PeerAdmission::LocalProbe => topic == health_topic,
         PeerAdmission::SubOnu { bound_mac, .. } => {
+            // Stock HL202 firmware also publishes its legacy mesh inventory topic
+            // to the upstream gateway broker, which QWRT redirects to this local
+            // broker. Allow it only for an ARP/topology-verified bound sub-ONU.
+            if topic == "lanhostmgr_ng/sub_devices" {
+                return true;
+            }
             if let Some(rest) = topic.strip_prefix("/fttr/maindev/data/") {
                 let Some(mac) = crate::mqtt_identity::normalize_target(rest) else {
                     return false;
@@ -688,6 +694,11 @@ fn lan_subscribe_allowed(filter: &str, admission: &PeerAdmission) -> bool {
     match admission {
         PeerAdmission::Denied(_) | PeerAdmission::LocalProbe => false,
         PeerAdmission::SubOnu { bound_mac, .. } => {
+            // Stock HL202 firmware subscribes to the gateway's legacy mesh topic;
+            // permit only the verified bound sub-ONU to keep that connection stable.
+            if filter == "lanhostmgr_ng/main_devices" {
+                return true;
+            }
             if filter == "/fttr/subdev/cmd/all" {
                 return true;
             }
@@ -1380,14 +1391,7 @@ async fn proxy_lan_connection(
                     idle_timeout = lan_idle_timeout_for_keep_alive(keep_alive);
                 }
                 PacketType::Publish => {
-                    if (header.byte1 & 0x01) != 0 {
-                        client_limiter.log(
-                            peer_addr,
-                            "blocked",
-                            "disallowed RETAIN=1 on LAN PUBLISH",
-                        );
-                        break;
-                    }
+                    let retain = (header.byte1 & 0x01) != 0;
                     let qos = (header.byte1 >> 1) & 0x03;
                     if qos == 3 || header.remaining_len < 2 {
                         client_limiter.log(peer_addr, "closed", "malformed PUBLISH");
@@ -1434,6 +1438,23 @@ async fn proxy_lan_connection(
                             &format!("disallowed PUBLISH to '{topic}'"),
                         );
                         break;
+                    }
+                    if retain {
+                        // Stock HL202 publishes its legacy mesh inventory retained.
+                        // Allow only that exact verified-sub-ONU topic and clear the
+                        // retain bit so nothing is persisted in the local broker.
+                        if matches!(admission, PeerAdmission::SubOnu { .. })
+                            && topic == "lanhostmgr_ng/sub_devices"
+                        {
+                            buf[0] &= !0x01;
+                        } else {
+                            client_limiter.log(
+                                peer_addr,
+                                "blocked",
+                                "disallowed RETAIN=1 on LAN PUBLISH",
+                            );
+                            break;
+                        }
                     }
 
                     // Unverified onboarding candidates MUST prove their HL202 telemetry

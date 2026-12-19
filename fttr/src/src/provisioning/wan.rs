@@ -36,6 +36,30 @@ pub fn load(id: &str) -> Result<Option<BTreeMap<String, Owned>>, String> {
     }
     Ok(Some(owned))
 }
+/// Admission view for an active lifecycle RPC. Unlike restart recovery, the
+/// current operation's transitional ownership entry (Deleting / AddingChild /
+/// AddingParent / DiscoveringChild) is valid authority while ACS queues the
+/// corresponding DeleteObject/AddObject. Restart recovery still uses `load()`,
+/// which excludes transitional states.
+pub(super) fn admission(id: &str) -> Result<Option<BTreeMap<String, Owned>>, String> {
+    let path = registry_path(id);
+    let text = match super::storage::read_to_string(path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read WAN ownership: {e}")),
+    };
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("invalid WAN ownership: {e}"))?;
+    if v["cwmp_id"] != id {
+        return Err("WAN ownership identity mismatch".into());
+    }
+    let mut owned: BTreeMap<String, Owned> = serde_json::from_value(v["owned"].clone())
+        .map_err(|e| format!("invalid WAN ownership records: {e}"))?;
+    for entry in owned.values_mut() {
+        entry.baseline = None;
+    }
+    Ok(Some(owned))
+}
 // Import ownership from the old controller checkpoint without replacing a newer
 // registry. Until discovery refreshes classification, protect every parent.
 pub(super) fn migrate_legacy(id: &str, owned: &BTreeMap<String, Owned>) -> Result<(), String> {
@@ -1081,12 +1105,10 @@ impl Reconciler {
         let owned: BTreeMap<_, _> = self
             .owned
             .iter()
-            .filter(|(_, entry)| {
-                matches!(
-                    entry.state,
-                    WanOwnershipState::Ready | WanOwnershipState::Protected
-                )
-            })
+            // Persist transitional ownership states too: an active DeleteObject/AddObject
+            // is authorized by ACS protect_management() reading this file while the entry
+            // is Deleting/AddingChild. load() filters non-Ready/Protected entries after
+            // restart, so transient state still never becomes restart ownership proof.
             .map(|(id, entry)| {
                 let mut entry = entry.clone();
                 entry.baseline = None;

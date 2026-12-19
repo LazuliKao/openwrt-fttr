@@ -32,6 +32,30 @@ mod status;
 pub use fttr_core::h3c_resources::{ONU_COUNT, RESOURCES};
 
 #[cfg(feature = "platform-h3c-hm2004-du")]
+static ACTIVE_RESOURCES: std::sync::OnceLock<super::resources::Resources> =
+    std::sync::OnceLock::new();
+
+/// Limit active slots to the driver's configured downstream port count when
+/// the installed kmod exposes it (QWRT kmod-h3c-fmcs uses downstream_ports=4).
+/// Fall back to the full 16-slot table when the parameter is absent.
+#[cfg(feature = "platform-h3c-hm2004-du")]
+pub(crate) fn active_resources() -> &'static super::resources::Resources {
+    ACTIVE_RESOURCES.get_or_init(|| {
+        let count = std::fs::read_to_string("/sys/module/h3c_fmcs/parameters/downstream_ports")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|&n| (1..=ONU_COUNT).contains(&n))
+            .unwrap_or(ONU_COUNT);
+        super::resources::Resources {
+            onu_ids: &RESOURCES.onu_ids[..count],
+            downstream_interfaces: &RESOURCES.downstream_interfaces[..count],
+            allocations: &RESOURCES.allocations[..count],
+            ..RESOURCES
+        }
+    })
+}
+
+#[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod calibration;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod diagnostics;

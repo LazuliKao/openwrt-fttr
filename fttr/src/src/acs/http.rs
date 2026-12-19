@@ -115,11 +115,9 @@ async fn request(req: hyper::Request<Incoming>, server: &Server) -> Result<Reque
     {
         return Err(Reply::empty(413));
     }
-    let path = req
-        .uri()
-        .path_and_query()
-        .map_or("/", |p| p.as_str())
-        .to_owned();
+    // Match on the HTTP path only; some CPE firmware (e.g. ZTE G7615AV5)
+    // appends a query string such as /cwmp?sn=<serial> to the ACS URL.
+    let path = req.uri().path().to_owned();
     let mut headers = BTreeMap::new();
     for (name, value) in req.headers() {
         let value = value.to_str().map_err(|_| Reply::empty(400))?;

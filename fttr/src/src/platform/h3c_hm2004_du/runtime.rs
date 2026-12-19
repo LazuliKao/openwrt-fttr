@@ -543,10 +543,10 @@ fn initialize_hardware(stopping: &AtomicBool) -> io::Result<OpticalState> {
                     .map_err(|error| io::Error::other(error.to_string())),
             );
             applied?;
-            if let Err(error) = network::prepare_management(&super::RESOURCES) {
+            if let Err(error) = network::prepare_management(super::active_resources()) {
                 eprintln!("[-] FTTR management interfaces: {error}");
             }
-            for &id in crate::platform::h3c_hm2004_du::RESOURCES.onu_ids {
+            for &id in crate::platform::h3c_hm2004_du::active_resources().onu_ids {
                 clear_offline_hardware(id)?;
             }
             Ok(())
@@ -588,7 +588,7 @@ async fn run_async(platform: PlatformContext) {
     let stopping = Arc::new(AtomicBool::new(false));
     network::start(
         network::PortActivation::BridgeService,
-        &super::RESOURCES,
+        super::active_resources(),
         is_downstream_port,
         hardware_ready.clone(),
         stopping.clone(),

@@ -42,10 +42,23 @@ pub fn decode<T: for<'a> std::ops::Index<&'a str, Output = Value>>(
             let Some(service) = row["value"].as_str() else {
                 continue;
             };
+            let services: Vec<String> = super::codec::service_tokens(service)
+                .map(str::to_ascii_uppercase)
+                .collect();
+            // Different vendor contracts can share a ServiceList field name while
+            // using different VLAN/tag fields (X_CMCC_VLANID vs X_CMCC_VLANIDMark).
+            // Ignore a layout whose tag field is absent unless the service list
+            // itself proves TR069 management ownership.
+            let tag_field = c.wan.enabled.unwrap_or(c.wan.vlan);
+            if !services.iter().any(|s| s == "TR069")
+                && !values
+                    .iter()
+                    .any(|v| v["name"] == tag_field.path(&parent, connection))
+            {
+                continue;
+            }
             result.push(ObservedWan {
-                services: super::codec::service_tokens(service)
-                    .map(str::to_ascii_uppercase)
-                    .collect(),
+                services,
                 tagged: c.wan.tagged(|name| {
                     let field = if name == c.wan.vlan.name {
                         c.wan.vlan

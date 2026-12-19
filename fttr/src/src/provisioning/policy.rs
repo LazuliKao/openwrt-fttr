@@ -8,7 +8,7 @@ pub(crate) fn owns_business_wan(
     parent: u32,
     connection: Option<(&str, u32)>,
 ) -> bool {
-    wan::load(device).ok().flatten().is_some_and(|owned| {
+    wan::admission(device).ok().flatten().is_some_and(|owned| {
         owned.values().any(|o| {
             o.parent == parent
                 && connection.is_none_or(|(kind, n)| o.kind == kind && o.connection == n)

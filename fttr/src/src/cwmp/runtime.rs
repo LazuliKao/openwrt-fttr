@@ -148,6 +148,15 @@ impl Discovery {
                     super::codec::service_tokens(service).any(|v| v.eq_ignore_ascii_case("TR069"));
                 let internet = super::codec::service_tokens(service)
                     .any(|v| v.eq_ignore_ascii_case("INTERNET"));
+                // Ignore vendor layouts whose tag field does not exist on this
+                // device (cm's X_CMCC_VLANID vs cm_mark's X_CMCC_VLANIDMark).
+                let tag_field = contract.wan.enabled.unwrap_or(contract.wan.vlan);
+                if !self.names.contains_key(&tag_field.path(&root, connection)) {
+                    if management {
+                        protected.insert(connection.into());
+                    }
+                    continue;
+                }
                 let tagged = contract.wan.tagged(|name| {
                     let field = if name == contract.wan.vlan.name {
                         contract.wan.vlan
