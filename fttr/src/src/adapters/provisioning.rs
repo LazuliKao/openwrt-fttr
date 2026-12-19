@@ -64,7 +64,7 @@ pub fn capabilities() -> Vec<AdapterCapability> {
                 Transport::Mqtt => "HL202 MQTT direct",
                 Transport::Omci => "OpenWrt private OMCI",
                 Transport::SmartLink => "HWTC sub-gateway SmartLink (WLAN)",
-                Transport::Acs => entry.id,
+                Transport::Acs => fttr_core::cwmp_ids::display_name(entry.id),
             },
         })
         .collect()

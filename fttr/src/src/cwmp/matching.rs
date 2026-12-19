@@ -1,5 +1,6 @@
 //! Mandatory filtering precedes auxiliary signature scoring; ties stay unresolved.
 use super::{
+    contract::Contract,
     discovery::{Evidence, Resolution, ScalarType},
     registry, vendor,
 };
@@ -10,23 +11,23 @@ fn coherent(evidence: &[Evidence], path: &str, kind: ScalarType) -> bool {
             .iter()
             .all(|e| e.writable == Some(true) && e.kind == Some(kind))
 }
+pub(super) fn matches_contract(
+    contract: &Contract,
+    evidence: &[Evidence],
+    parent: &str,
+    connection: &str,
+) -> bool {
+    let w = contract.wan;
+    [Some(w.service), Some(w.vlan), Some(w.priority), w.enabled]
+        .into_iter()
+        .flatten()
+        .all(|f| coherent(evidence, &f.path(parent, connection), f.kind))
+}
+
 pub fn match_wan(evidence: &[Evidence], parent: &str, connection: &str) -> Resolution {
     let mut candidates = Vec::new();
     for contract in vendor::candidates() {
-        let w = contract.wan;
-        let complete = coherent(
-            evidence,
-            &w.service.path(parent, connection),
-            w.service.kind,
-        ) && coherent(evidence, &w.vlan.path(parent, connection), w.vlan.kind)
-            && coherent(
-                evidence,
-                &w.priority.path(parent, connection),
-                w.priority.kind,
-            )
-            && w.enabled
-                .is_none_or(|f| coherent(evidence, &f.path(parent, connection), f.kind));
-        if !complete {
+        if !matches_contract(contract, evidence, parent, connection) {
             continue;
         }
         let mut score = 0;

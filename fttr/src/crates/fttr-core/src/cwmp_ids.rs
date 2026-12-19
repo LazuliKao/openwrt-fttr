@@ -11,6 +11,14 @@ pub const HWTC_K155: &str = "hwtc-k155-hw";
 pub const ZTE_G1612: &str = "zte-g1612-ct";
 pub const ZTE_G7615AV5: &str = "zte-g7615av5-cm";
 pub const UNP720Z: &str = "unp720z-cm";
+pub const CMIOT_P2NG_CIN: &str = "cmiot-p2ng-cin";
+
+pub fn display_name(id: &'static str) -> &'static str {
+    match id {
+        CMIOT_P2NG_CIN => "P2Ng-CIN",
+        _ => id,
+    }
+}
 
 pub fn available() -> Vec<&'static str> {
     let mut ids = vec![VENDOR_CU, VENDOR_CM, VENDOR_CM_MARK, VENDOR_CT, VENDOR_HW];
@@ -25,6 +33,9 @@ pub fn available() -> Vec<&'static str> {
     }
     if cfg!(feature = "device-umzq") {
         ids.push(UNP720Z);
+    }
+    if cfg!(feature = "device-cmiot") {
+        ids.push(CMIOT_P2NG_CIN);
     }
     ids
 }

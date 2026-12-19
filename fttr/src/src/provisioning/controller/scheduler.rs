@@ -1154,8 +1154,10 @@ fn identity(
 /// `None` (no resolved contract yet) keeps the requested scope.
 fn wan_full_sync(full_sync: bool, contract: Option<&crate::cwmp::contract::Contract>) -> bool {
     full_sync
-        && contract
-            .is_none_or(|c| c.capability_groups.wan == crate::cwmp::contract::Support::Supported)
+        && contract.is_none_or(|c| {
+            c.capability_groups.wan == crate::cwmp::contract::Support::Supported
+                && !c.requirements.explicit_owned_wan
+        })
 }
 
 /// False retains the original tick's early-continue boundary (no ownership publication).
@@ -1188,6 +1190,8 @@ fn reconcile(
     }
     op.device.resolved_contract = Some(op.capabilities.selected().unwrap().to_owned());
     if !op.compiled {
+        let contract = op.device.contract();
+        crate::cwmp::compiler::retain_applicable(&mut op.device, contract);
         match op.capabilities.endpoints(&op.device) {
             Ok(endpoints) => {
                 crate::cwmp::compiler::compile_device(&mut op.device, &endpoints);
@@ -1356,7 +1360,8 @@ mod reload_boundary_tests {
         assert!(wan_full_sync(true, None));
         assert!(!wan_full_sync(false, None));
         for contract in crate::cwmp::registry::available() {
-            let expected = contract.capability_groups.wan == Support::Supported;
+            let expected = contract.capability_groups.wan == Support::Supported
+                && !contract.requirements.explicit_owned_wan;
             assert_eq!(
                 wan_full_sync(true, Some(contract)),
                 expected,

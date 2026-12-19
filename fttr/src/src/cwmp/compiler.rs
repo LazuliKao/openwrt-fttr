@@ -1,5 +1,9 @@
 //! Convert business intent to a parameter plan using resolved object instances.
-use super::{codec::encode_services, contract::Contract, path::*};
+use super::{
+    codec::encode_services,
+    contract::{Contract, ReadbackRule, Support},
+    path::*,
+};
 use crate::provisioning::model::BindingIntent;
 use crate::provisioning::model::{ConnectionMode, Parameter, ParameterKind, VlanMode, WanIntent};
 
@@ -240,7 +244,16 @@ pub fn compile_binding(
 /// against the actual AddObject/inventory instance, retaining disabled Enable.
 pub fn compile_device(device: &mut crate::provisioning::model::Device, endpoints: &EndpointMap) {
     let contract = device.contract();
+    retain_applicable(device, contract);
     for item in &mut device.items {
+        if contract.requirements.explicit_owned_wan
+            && (item.auto_instance.is_none()
+                || (item.wan_intent.is_none() && item.binding_intent.is_none()))
+        {
+            item.parameters.clear();
+            item.blocked = Some("selected contract requires an allocated WAN intent".into());
+            continue;
+        }
         let objects = WanObjects {
             parent: item.auto_instance.unwrap_or(1),
             connection: 1,
@@ -269,6 +282,29 @@ pub fn compile_device(device: &mut crate::provisioning::model::Device, endpoints
             }
         }
     }
+}
+
+/// Project a shared template onto the capabilities of one device.
+pub fn retain_applicable(device: &mut crate::provisioning::model::Device, contract: &Contract) {
+    use crate::provisioning::model::{EndpointRef, ItemKind};
+
+    if contract.capability_groups.wlan != Support::Unsupported {
+        return;
+    }
+    let wired = |endpoint: &EndpointRef| !matches!(endpoint, EndpointRef::Ssid { .. });
+    device.items.retain_mut(|item| {
+        if item.kind == ItemKind::Ssid {
+            return false;
+        }
+        if let Some(intent) = &mut item.wan_intent {
+            intent.bindings.retain(wired);
+        }
+        if let Some(intent) = &mut item.binding_intent {
+            intent.endpoints.retain(wired);
+            return !intent.endpoints.is_empty();
+        }
+        true
+    });
 }
 
 pub fn compile_wan(
@@ -359,11 +395,19 @@ pub fn compile_wan(
         }
     }
     if let Some(f) = w.enabled {
-        add(
-            f.path(&parent, &connection),
-            if vlan == 0 { "0" } else { "1" }.into(),
-            ParameterKind::Boolean,
-        );
+        let (value, kind) = match f.readback {
+            ReadbackRule::TaggedOnly(tag) if vlan != 0 => {
+                (tag.to_string(), ParameterKind::UnsignedInt)
+            }
+            ReadbackRule::TaggedOnly(_) => {
+                return Err("untagged VLAN mode is unverified by this contract".into())
+            }
+            _ => (
+                if vlan == 0 { "0" } else { "1" }.into(),
+                ParameterKind::Boolean,
+            ),
+        };
+        add(f.path(&parent, &connection), value, kind);
     }
     // The wire type follows the type the device reported for the field.
     let number = |kind| match kind {

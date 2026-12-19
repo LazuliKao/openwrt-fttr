@@ -337,20 +337,26 @@ impl Discovery {
                         self.invalidate("parameter name outside requested discovery scope");
                         return;
                     }
-                    let writable = match row["writable"].as_str() {
-                        Some("1" | "true") => true,
-                        Some("0" | "false") => false,
-                        _ => match row["writable"].as_bool() {
-                            Some(value) => value,
-                            None => {
-                                reusable = false;
-                                false
-                            }
-                        },
+                    // Object rows describe topology here, not writable leaves.
+                    // Some CPEs repeat an object with conflicting Writable flags.
+                    let writable = if name.ends_with('.') {
+                        false
+                    } else {
+                        match row["writable"].as_str() {
+                            Some("1" | "true") => true,
+                            Some("0" | "false") => false,
+                            _ => match row["writable"].as_bool() {
+                                Some(value) => value,
+                                None => {
+                                    reusable = false;
+                                    false
+                                }
+                            },
+                        }
                     };
                     if let Some(old) = self.names.insert(name.into(), writable) {
                         if old != writable {
-                            self.invalidate("conflicting writable evidence");
+                            self.invalidate(&format!("conflicting writable evidence for {name}"));
                             return;
                         }
                         reusable = false;
@@ -510,11 +516,16 @@ impl Discovery {
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
         let known = if self.requested != "auto" {
-            registry::lookup(&self.requested).ok()
+            let Ok(contract) = registry::lookup(&self.requested) else {
+                self.invalidate("configured CWMP contract is unavailable");
+                return;
+            };
+            Some(contract)
         } else {
             super::identity::specialization(&identity)
         };
         let mut candidates = BTreeSet::new();
+        let explicit_candidate = known.filter(|c| self.requested != "auto" && !c.writes_verified);
         let mut objects = BTreeSet::new();
         for path in self.names.keys() {
             for kind in ["WANIPConnection", "WANPPPConnection"] {
@@ -528,6 +539,14 @@ impl Discovery {
         for (parent, kind, instance) in objects {
             let root = format!("{parent}.");
             let connection = format!("{parent}.{kind}.{instance}.");
+            // A configured candidate can have a typed signature not
+            // shared by vendor-wide candidates. Do not widen automatic matching.
+            if explicit_candidate.is_some_and(|c| {
+                !super::matching::matches_contract(c, &evidence, &root, &connection)
+            }) {
+                self.invalidate("discovered WAN parameters do not match the selected candidate");
+                return;
+            }
             match super::discovery::match_wan(&evidence, &root, &connection) {
                 Resolution::Matched(c) => {
                     candidates.insert(c.vendor);
@@ -537,6 +556,10 @@ impl Discovery {
                     return;
                 }
                 Resolution::Incomplete => {
+                    if let Some(contract) = explicit_candidate {
+                        candidates.insert(contract.vendor);
+                        continue;
+                    }
                     self.invalidate("incomplete WAN capability evidence; identity alone cannot authorize lifecycle operations");
                     return;
                 }
@@ -550,9 +573,11 @@ impl Discovery {
             if identity.optical_vendor == "HWTC" && candidates.contains("hw") {
                 registry::lookup("hwtc-hw").ok()
             } else {
-                registry::available()
-                    .into_iter()
-                    .find(|c| candidates.contains(c.vendor) && !c.writes_verified)
+                registry::available().into_iter().find(|c| {
+                    candidates.contains(c.vendor)
+                        && !c.writes_verified
+                        && !c.requirements.explicit_owned_wan
+                })
             }
         });
         let Some(contract) = selected else {
@@ -600,7 +625,9 @@ impl Discovery {
                 return;
             }
         }
-        if !contract.writes_verified {
+        if !contract.writes_verified
+            && !(self.requested == contract.id && contract.requirements.explicit_owned_wan)
+        {
             self.selected = Some(contract.id.into());
             self.stage = "blocked";
             self.reason = "matched candidate has no verified write implementation".into();
@@ -837,6 +864,53 @@ pub(crate) mod tests {
             panic!("identity mismatch must not probe another child")
         });
         assert!(mismatch.blocked());
+    }
+
+    #[test]
+    fn p2ng_unsigned_mark_signature_requires_explicit_selection_across_variants() {
+        const CONNECTION: &str =
+            "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1.";
+        const ID: &str = fttr_core::cwmp_ids::CMIOT_P2NG_CIN;
+        for (requested, model, kind, writable, valid) in [
+            (ID, "P2Ng-CIN", ScalarType::UnsignedInt, true, true),
+            (ID, "P2Ng-CINp", ScalarType::UnsignedInt, true, true),
+            (ID, "P2Ng-CINz", ScalarType::UnsignedInt, true, true),
+            ("auto", "P2Ng-CINz", ScalarType::UnsignedInt, true, false),
+            (ID, "P2Ng-CIN", ScalarType::Int, true, false),
+            (ID, "P2Ng-CIN", ScalarType::UnsignedInt, false, false),
+        ] {
+            let mut probe = Discovery::new(requested);
+            probe.identity = Some(Identity {
+                optical_vendor: "CIOT".into(),
+                optical_serial: "CIOT00000123".into(),
+                cwmp_serial: "CIOT00000123".into(),
+                product_class: model.into(),
+                software_version: String::new(),
+                hardware_version: String::new(),
+            });
+            for (leaf, kind, value, writable) in [
+                ("X_CMCC_ServiceList", ScalarType::String, "TR069", true),
+                ("X_CMCC_VLANMode", ScalarType::UnsignedInt, "2", true),
+                ("X_CMCC_VLANIDMark", kind, "4000", writable),
+                ("X_CMCC_802-1pMark", kind, "7", true),
+            ] {
+                let path = format!("{CONNECTION}{leaf}");
+                probe.names.insert(path.clone(), writable);
+                probe.values.insert(path, (kind, value.into()));
+            }
+            let firmware = "InternetGatewayDevice.DeviceInfo.SoftwareVersion";
+            probe.names.insert(firmware.into(), false);
+            probe
+                .values
+                .insert(firmware.into(), (ScalarType::String, "v1".into()));
+            probe.resolve();
+            let expected = (valid && cfg!(feature = "device-cmiot")).then_some(ID);
+            assert_eq!(probe.selected(), expected, "{requested}: {}", probe.reason);
+            assert_eq!(probe.ready(), expected.is_some());
+            assert_eq!(probe.blocked(), expected.is_none());
+            assert!(probe.protected_wan().contains(CONNECTION));
+            assert!(!probe.covers_writable(TREE_REVISION, [SSID]));
+        }
     }
 
     #[test]

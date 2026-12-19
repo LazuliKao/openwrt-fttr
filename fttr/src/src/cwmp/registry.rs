@@ -17,6 +17,8 @@ pub fn available() -> Vec<&'static Contract> {
         &crate::devices::zte::g7615av5::cwmp::CONTRACT,
         #[cfg(feature = "device-umzq")]
         &crate::devices::umzq::unp720z::cwmp::CONTRACT,
+        #[cfg(feature = "device-cmiot")]
+        &crate::devices::cmiot::CONTRACT,
     ];
     vendor::candidates()
         .into_iter()
@@ -33,6 +35,30 @@ pub fn lookup(id: &str) -> Result<&'static Contract, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmiot_contract_is_feature_gated_and_requires_explicit_wan_apply() {
+        let candidate = lookup("cmiot-p2ng-cin");
+        if cfg!(feature = "device-cmiot") {
+            let candidate = candidate.unwrap();
+            assert!(!candidate.writes_verified);
+            assert!(candidate.requirements.explicit_owned_wan);
+            assert_eq!(
+                candidate.capability_groups.wan,
+                super::super::contract::Support::Supported
+            );
+            assert_eq!(
+                candidate.capability_groups.wlan,
+                super::super::contract::Support::Unsupported
+            );
+            assert_eq!(
+                candidate.capability_groups.binding,
+                super::super::contract::Support::Unverified
+            );
+        } else {
+            assert!(candidate.is_err());
+        }
+    }
 
     #[test]
     fn shared_identifiers_match_runtime_registry_in_order() {

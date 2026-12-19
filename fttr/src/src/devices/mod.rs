@@ -2,6 +2,9 @@
 use crate::cwmp;
 use crate::model::BusinessPhase;
 
+#[cfg(feature = "device-cmiot")]
+pub(crate) mod cmiot;
+
 pub fn observe_mqtt_report(source: &str, payload: &[u8], received: u64) -> bool {
     #[cfg(all(feature = "device-hl202", feature = "mqtt"))]
     {
@@ -33,7 +36,7 @@ pub(crate) mod zte;
 
 /// Optional device identity rules, independent of the shared OMCI bridge implementation.
 pub(crate) fn matches_cwmp_identity(optical_sn: &str, product_class: &str, serial: &str) -> bool {
-    for family in ["hl202", "hwtc", "star", "zte", "umzq"] {
+    for family in ["hl202", "hwtc", "star", "zte", "umzq", "cmiot"] {
         if matches_cwmp_adapter(family, optical_sn, product_class, serial) {
             return true;
         }
@@ -41,9 +44,8 @@ pub(crate) fn matches_cwmp_identity(optical_sn: &str, product_class: &str, seria
     if cwmp::vendor::ct::matches_identity(optical_sn, product_class, serial) {
         return true;
     }
-    // Identity stays model-scoped: a bare serial-substring match would bind a
-    // device whose ProductClass belongs to another model. Vendors that embed
-    // the optical SN in the CWMP serial declare it in their model rule.
+    // There is no cross-vendor substring fallback. Each vendor defines its
+    // serial encoding and any additional identity constraints.
     let _ = (optical_sn, product_class, serial);
     false
 }
@@ -83,6 +85,8 @@ pub fn matches_cwmp_adapter(
         "zte" => zte::matches_cwmp(optical_sn, product_class, serial),
         #[cfg(feature = "device-umzq")]
         "umzq" => umzq::matches_cwmp(product_class),
+        #[cfg(feature = "device-cmiot")]
+        "cmiot" => cmiot::matches_cwmp(optical_sn, serial),
         "generic" => {
             if cwmp::vendor::ct::matches_identity(optical_sn, product_class, serial) {
                 return true;

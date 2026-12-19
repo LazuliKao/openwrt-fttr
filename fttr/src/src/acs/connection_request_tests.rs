@@ -400,6 +400,43 @@ fn first_401_without_digest_is_a_challenge_error() {
 }
 
 #[test]
+fn digest_retry_reuses_challenge_connection_when_cpe_keeps_alive() {
+    // Some CPEs bind the digest nonce to the TCP connection that issued the
+    // 401 challenge. The authenticated retry must travel on the same socket;
+    // otherwise the CPE rejects it with 401. Regression test for the
+    // pool_max_idle_per_host(0) setting that opened a fresh connection for
+    // each GET.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/tr69", listener.local_addr().unwrap());
+    let cpe = std::thread::spawn(move || {
+        let mut stream = accept_with_timeout(&listener);
+        let first = read_headers(&stream);
+        assert!(!first.to_ascii_lowercase().contains("authorization:"));
+        // Deliberately no Connection: close — the connection must be reused.
+        write!(stream, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"realm@ecntcwmp\", nonce=\"test-nonce\", qop=\"auth\"\r\nContent-Length: 0\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        let second = read_headers(&stream);
+        assert!(
+            second
+                .to_ascii_lowercase()
+                .contains("authorization: digest"),
+            "authenticated retry did not reuse the challenge connection"
+        );
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let outcome = request(
+        &Target::parse(&url, "127.0.0.1").unwrap(),
+        &configs(&url)[DEVICE],
+    );
+    cpe.join().unwrap();
+    assert_eq!(outcome, Outcome::Accepted { http_status: 200 });
+}
+
+#[test]
 fn no_callback_releases_provisional_rpc_capacity_during_backoff() {
     let (url, cpe) = mock_cpe(
         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),

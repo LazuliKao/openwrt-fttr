@@ -8,6 +8,7 @@ pub const BASE: Contract = Contract {
     capability_groups: UNVERIFIED,
     references: None,
     requirements: OperationRequirements {
+        explicit_owned_wan: false,
         disable_wan_before_write: true,
         settle_seconds: 0,
     },

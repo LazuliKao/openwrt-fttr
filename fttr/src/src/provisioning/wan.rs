@@ -306,7 +306,7 @@ impl Reconciler {
             && self.task.is_none()
             && self.stage == WanPhase::Next
         {
-            if apply {
+            if apply && !device.contract().requirements.explicit_owned_wan {
                 self.order_mapping(device);
             }
             self.stage = WanPhase::Done;
@@ -766,7 +766,7 @@ impl Reconciler {
         }
         if self.current.is_none() {
             let Some((id, delete)) = self.actions.pop_front() else {
-                if apply {
+                if apply && !device.contract().requirements.explicit_owned_wan {
                     self.order_mapping(device);
                 }
                 self.stage = WanPhase::Done;
@@ -929,6 +929,31 @@ impl Reconciler {
                 .map(|p| p.value.as_str())
                 .unwrap_or("");
             let contract = device.contract().wan;
+            if device.contract().requirements.explicit_owned_wan {
+                if let Some(old) = previous.get(id) {
+                    self.owned.insert(id.clone(), old.clone());
+                    let same_path = |o: &Owned| {
+                        (o.parent, o.connection, o.kind.as_str())
+                            == (old.parent, old.connection, old.kind.as_str())
+                    };
+                    let unique = previous.values().filter(|o| same_path(o)).count() == 1;
+                    if old.state == WanOwnershipState::Ready
+                        && unique
+                        && old.kind == "WANIPConnection"
+                        && !old.service_list.is_empty()
+                        && editable.iter().any(|o| {
+                            same_path(o) && o.service_list.eq_ignore_ascii_case(&old.service_list)
+                        })
+                    {
+                        self.actions.push_back((id.clone(), false));
+                    } else {
+                        self.results.insert(id.clone(), json!({"state":"blocked","reason":"previously owned WAN is absent or no longer matches its recorded ownership; replacement withheld"}));
+                    }
+                } else if item.blocked.is_none() && !service.is_empty() {
+                    self.actions.push_back((id.clone(), false));
+                }
+                continue;
+            }
             let untagged = contract.tagged(|name| {
                 item.parameters
                     .iter()
@@ -1020,6 +1045,11 @@ impl Reconciler {
                 self.remap(device, id);
             }
             self.actions.push_back((id.clone(), false));
+        }
+        if device.contract().requirements.explicit_owned_wan {
+            // A targeted apply must not forget ownership of other template items.
+            self.owned
+                .extend(previous.into_iter().filter(|(id, _)| !desired.contains(id)));
         }
         if self.prune {
             for (index, o) in editable.iter().enumerate().skip(desired.len()).rev() {
@@ -1274,6 +1304,39 @@ mod tests {
     }
     fn ok(parameters: Value) -> Value {
         json!({"state":"completed","result":{"parameters":parameters}})
+    }
+    #[cfg(feature = "device-cmiot")]
+    #[test]
+    fn p2ng_wan_never_adopts_external_rows_or_remaps_owned_item_ids() {
+        let mut d = device();
+        d.provisioning_adapter = fttr_core::cwmp_ids::CMIOT_P2NG_CIN.into();
+        d.items[0].parameters[0].name = format!("{ROOT}1000.WANIPConnection.1.X_CMCC_ServiceList");
+        d.items[0].parameters[0].value = "OTHER".into();
+        let row = |parent| Owned {
+            parent,
+            connection: 1,
+            kind: ip_kind(),
+            state: WanOwnershipState::Ready,
+            service_list: "OTHER".into(),
+            baseline: None,
+        };
+        let mut r = Reconciler::new(&d, BTreeMap::new(), false);
+        r.discovered = vec![row(1), row(2)];
+        r.discover_next(&mut d);
+        assert!(r.owned.is_empty());
+        assert_eq!(r.actions.pop_front(), Some(("internet".into(), false)));
+
+        r.owned.insert("internet".into(), row(2));
+        r.owned.insert("other_template_item".into(), row(3));
+        r.discover_next(&mut d);
+        assert_eq!(r.owned["internet"].parent, 2);
+        assert_eq!(r.owned["other_template_item"].parent, 3);
+        assert_eq!(r.actions.pop_front(), Some(("internet".into(), false)));
+
+        r.discovered[1].service_list = "IPTV".into();
+        r.discover_next(&mut d);
+        assert!(r.actions.is_empty());
+        assert_eq!(r.results["internet"]["state"], "blocked");
     }
     #[test]
     #[cfg_attr(not(feature = "device-hwtc"), ignore = "requires HWTC contract")]

@@ -432,6 +432,14 @@ impl Reconciler {
         )
     }
     pub fn new(d: &Device, registry: Registry, cleanup: bool) -> Self {
+        let contract_id = d
+            .resolved_contract
+            .as_deref()
+            .unwrap_or(&d.provisioning_adapter);
+        let contract = crate::cwmp::registry::lookup(contract_id).ok();
+        let unsupported = contract.is_some_and(|c| {
+            c.capability_groups.wlan == crate::cwmp::contract::Support::Unsupported
+        });
         let desired: BTreeSet<_> = d
             .items
             .iter()
@@ -440,16 +448,13 @@ impl Reconciler {
             .collect();
         let mut preserve = d.wifi_preserve.clone();
         if !d.wifi_cleanup_reserved {
-            let contract_id = d
-                .resolved_contract
-                .as_deref()
-                .unwrap_or(&d.provisioning_adapter);
-            if let Ok(contract) = crate::cwmp::registry::lookup(contract_id) {
+            if let Some(contract) = contract {
                 preserve.extend(contract.wlan.reserved_instances.iter().copied());
             }
         }
-        let skip = desired.is_empty()
-            && (!cleanup || (d.wifi_cleanup == "preserve" && registry.owned.is_empty()));
+        let skip = unsupported
+            || (desired.is_empty()
+                && (!cleanup || (d.wifi_cleanup == "preserve" && registry.owned.is_empty())));
         Self {
             registry,
             results: BTreeMap::new(),

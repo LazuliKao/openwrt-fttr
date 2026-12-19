@@ -41,6 +41,7 @@ fn capabilities_offline_queries_agree_without_controller_initialization() {
         (cfg!(feature = "device-fiberhome"), "device-fiberhome"),
         (cfg!(feature = "device-realtek"), "device-realtek"),
         (cfg!(feature = "device-umzq"), "device-umzq"),
+        (cfg!(feature = "device-cmiot"), "device-cmiot"),
         (cfg!(feature = "acs"), "acs"),
         (cfg!(feature = "acs-bridge"), "acs-bridge"),
         (cfg!(feature = "mqtt"), "mqtt"),

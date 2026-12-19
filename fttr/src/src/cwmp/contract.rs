@@ -26,6 +26,7 @@ pub enum ReadbackRule {
     Exact,
     Boolean,
     Set,
+    TaggedOnly(u32),
     ServiceSet,
     Secret,
 }
@@ -59,6 +60,8 @@ pub enum ReferenceEncoding {
 pub struct OperationRequirements {
     pub disable_wan_before_write: bool,
     pub settle_seconds: u64,
+    /// Allow explicit provisioning of owned WANs, but never automatic writes.
+    pub explicit_owned_wan: bool,
 }
 impl Field {
     pub fn path(self, parent: &str, connection: &str) -> String {
@@ -95,7 +98,11 @@ pub fn boolean_value(value: &str) -> Option<bool> {
 impl WanContract {
     pub fn tagged(self, mut value: impl FnMut(&str) -> Option<String>) -> Option<bool> {
         if let Some(field) = self.enabled {
-            boolean_value(&value(field.name)?)
+            let value = value(field.name)?;
+            match field.readback {
+                ReadbackRule::TaggedOnly(tag) => value.trim().parse::<u32>().ok().map(|v| v == tag),
+                _ => boolean_value(&value),
+            }
         } else {
             value(self.vlan.name)?.parse::<u32>().ok().map(|v| v != 0)
         }
@@ -337,6 +344,11 @@ pub const fn boolean(mut field: Field) -> Field {
     field.readback = ReadbackRule::Boolean;
     field
 }
+pub const fn tagged_only(mut field: Field, tag: u32) -> Field {
+    field.kind = ValueKind::UnsignedInt;
+    field.readback = ReadbackRule::TaggedOnly(tag);
+    field
+}
 pub const fn reference(mut field: Field) -> Field {
     field.readback = ReadbackRule::Set;
     field
@@ -354,6 +366,9 @@ pub fn equivalent_field(field: Field, desired: &str, observed: &str) -> bool {
     match field.readback {
         ReadbackRule::Boolean => {
             boolean_value(desired).is_some() && boolean_value(desired) == boolean_value(observed)
+        }
+        ReadbackRule::TaggedOnly(tag) => {
+            desired.parse::<u32>() == Ok(tag) && observed.trim().parse::<u32>() == Ok(tag)
         }
         ReadbackRule::ServiceSet => {
             super::codec::service_tokens(desired)

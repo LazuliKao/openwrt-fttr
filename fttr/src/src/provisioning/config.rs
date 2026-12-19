@@ -614,6 +614,9 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
         d.items.push(item);
     }
     for d in &mut cfg.devices {
+        if let Ok(contract) = crate::cwmp::registry::lookup(&d.provisioning_adapter) {
+            crate::cwmp::compiler::retain_applicable(d, contract);
+        }
         d.items.sort_by_key(|i| {
             (
                 if i.service_type == "tr069" {

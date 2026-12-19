@@ -138,7 +138,13 @@ fn client() -> &'static HttpClient {
             .http1_title_case_headers(true)
             .http1_max_buf_size(16 * 1024)
             .retry_canceled_requests(false)
-            .pool_max_idle_per_host(0)
+            // Some CPEs bind the digest nonce to the TCP connection that
+            // issued the 401 challenge. The challenge and the authenticated
+            // retry must therefore share one connection; keep a single idle
+            // connection per host so hyper reuses it. Without this, the
+            // unauthenticated and authenticated GETs land on different
+            // sockets and the second is rejected with 401.
+            .pool_max_idle_per_host(1)
             .build(https)
     })
 }

@@ -520,6 +520,10 @@ impl Controller {
     fn automatic_write_admitted(&self, device: &Device) -> bool {
         if device.uses_openwrt_omci() {
             self.config.enabled && self.config.automatic && device.openwrt.managed
+        } else if crate::cwmp::registry::lookup(&device.provisioning_adapter)
+            .is_ok_and(|c| c.requirements.explicit_owned_wan)
+        {
+            false
         } else {
             self.snapshots.is_none() || super::runtime_store::approved(&device.optical_sn)
         }
@@ -1143,6 +1147,31 @@ mod tests {
             "two":{"product_class":"SG631Z-C","serial":"OTHER-STAR1234ABCD-SUFFIX"}
         }});
         assert_eq!(discovered_identity(&ambiguous, "STAR1234ABCD"), None);
+    }
+    #[test]
+    fn p2ng_identity_requires_feature_full_serial_and_unique_match_across_variants() {
+        let sn = "CIOT00A1BC23";
+        let inform = |model: &str, serial: &str| json!({"product_class":model,"serial":serial});
+        for model in ["P2Ng-CIN", "P2Ng-CINz", "P2Ng-CINp"] {
+            let devices = json!({"devices": {"child": inform(model, sn)}});
+            assert_eq!(
+                discovered_identity(&devices, sn),
+                cfg!(feature = "device-cmiot").then(|| "child".into())
+            );
+        }
+        for (optical_sn, model, serial) in [
+            (sn, "P2Ng-CINp", "CIOT00A1BC24"),
+            (sn, "P2Ng-CIN", "XCIOT00A1BC23"),
+            ("TEST00A1BC23", "P2Ng-CINz", "TEST00A1BC23"),
+            ("CIOT00A1BC2X", "P2Ng-CIN", "CIOT00A1BC2X"),
+        ] {
+            let devices = json!({"devices": {"child": inform(model, serial)}});
+            assert_eq!(discovered_identity(&devices, optical_sn), None);
+        }
+        let ambiguous = json!({"devices": {
+            "first": inform("P2Ng-CINz", sn), "second": inform("P2Ng-CINp", sn),
+        }});
+        assert_eq!(discovered_identity(&ambiguous, sn), None);
     }
     #[test]
     fn business_status_uses_its_own_channel_and_disabled_devices_are_not_pending() {

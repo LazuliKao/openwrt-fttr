@@ -93,7 +93,10 @@ pub fn provisioning() -> Vec<AdapterCapability> {
         entries.extend(
             crate::cwmp_ids::available()
                 .into_iter()
-                .map(|id| AdapterCapability { id, name: id }),
+                .map(|id| AdapterCapability {
+                    id,
+                    name: crate::cwmp_ids::display_name(id),
+                }),
         );
     }
     entries
