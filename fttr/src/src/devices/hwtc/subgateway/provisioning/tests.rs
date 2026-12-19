@@ -37,17 +37,17 @@ fn make_resp(seq: u32, action: &str, xml: &str, ret_code: i32) -> Frame {
 
 fn test_device(ssid: &str, key: &str) -> Device {
     Device {
-        id: "k155_test".into(),
+        id: "hwtc_test".into(),
         optical_sn: "HWTC0000CAFE".into(),
         cwmp_id: "pending:HWTC0000CAFE".into(),
         omci_adapter: "hwtc".into(),
         bootstrap_adapter: "none".into(),
-        provisioning_adapter: crate::adapters::provisioning::K155_SMARTLINK.into(),
+        provisioning_adapter: crate::adapters::provisioning::HWTC_SMARTLINK.into(),
         openwrt: OpenwrtTargets::default(),
         resolved_contract: None,
         connection_request: ConnectionRequest::default(),
         items: vec![Item {
-            id: "k155_test__wifi__main_2g".into(),
+            id: "hwtc_test__wifi__main_2g".into(),
             kind: ItemKind::Ssid,
             service_type: String::new(),
             guard: None,

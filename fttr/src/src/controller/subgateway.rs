@@ -45,7 +45,7 @@ fn active_onus(engine: &Arc<Mutex<PonEngine>>, services: &States) -> HashMap<Str
 
 use crate::net_util::now_secs;
 
-/// List manageable sub-gateways (HL202 MQTT + configured K155 SmartLink).
+/// List manageable sub-gateways (HL202 MQTT + configured HWTC SmartLink).
 /// Reads only live runtime/registry state; no SmartLink RPC is issued here.
 pub(crate) fn list(engine: &Arc<Mutex<PonEngine>>, services: &States) -> SubGatewayListReply {
     let mut devices: Vec<SubGatewayDevice> = Vec::new();
@@ -106,7 +106,7 @@ pub(crate) fn list(engine: &Arc<Mutex<PonEngine>>, services: &States) -> SubGate
         let model = info
             .map(|entry| entry.model.clone())
             .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("unknown"))
-            .unwrap_or_else(|| "K155".into());
+            .unwrap_or_else(|| "unknown".into());
         let online = info.is_some_and(|entry| entry.online);
         let smartlink = match crate::devices::smartlink_device_view(&device.optical_sn, online, now)
         {
@@ -118,7 +118,7 @@ pub(crate) fn list(engine: &Arc<Mutex<PonEngine>>, services: &States) -> SubGate
             onu_id,
             model,
             name: device.name,
-            adapter: SubGatewayAdapter::K155Smartlink,
+            adapter: SubGatewayAdapter::HwtcSmartlink,
             optical_online: online,
             can_execute: false,
             mqtt: None,

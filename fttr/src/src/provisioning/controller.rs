@@ -258,14 +258,14 @@ pub(crate) struct SmartLinkSubGateway {
     pub pinned_onu_id: Option<u16>,
 }
 
-/// Configured K155 SmartLink sub-gateways (cheap view without building the
+/// Configured HWTC SmartLink sub-gateways (cheap view without building the
 /// full provisioning snapshot). Used by the sub-gateway management list.
 pub(crate) fn smartlink_subgateways() -> Vec<SmartLinkSubGateway> {
     let c = controller().lock().unwrap();
     c.config
         .devices
         .iter()
-        .filter(|d| d.uses_k155_smartlink())
+        .filter(|d| d.uses_hwtc_smartlink())
         .map(|d| SmartLinkSubGateway {
             name: c.config.labels.get(&d.id).cloned(),
             optical_sn: d.optical_sn.clone(),
@@ -732,7 +732,7 @@ impl Controller {
                     d.provisioning_adapter.as_str()
                 },
             );
-            let wlan_modes = if d.uses_k155_smartlink() {
+            let wlan_modes = if d.uses_hwtc_smartlink() {
                 crate::devices::smartlink_wlan_modes()
             } else {
                 crate::cwmp::registry::lookup(contract_id)
@@ -750,7 +750,7 @@ impl Controller {
         }
         match device.backend() {
             "command" => {
-                if device.uses_k155_smartlink() {
+                if device.uses_hwtc_smartlink() {
                     self.smartlink
                         .get(&device.id)
                         .is_some_and(|s| s["state"] == "online")
@@ -1176,13 +1176,13 @@ mod tests {
     }
 
     #[test]
-    fn k155_smartlink_status_tracks_smartlink_channel_and_publishes_verified_wlan_modes() {
+    fn hwtc_smartlink_status_tracks_smartlink_channel_and_publishes_verified_wlan_modes() {
         let mut c = Controller::default();
         let mut d = operation(OperationPhase::Completed, false).device;
         d.optical_sn = "HWTC00001234".into();
         d.omci_adapter = "hwtc".into();
         d.bootstrap_adapter = "none".into();
-        d.provisioning_adapter = crate::adapters::provisioning::K155_SMARTLINK.into();
+        d.provisioning_adapter = crate::adapters::provisioning::HWTC_SMARTLINK.into();
         crate::omci_auth::test_authorize(&d.optical_sn);
 
         c.smartlink.insert(

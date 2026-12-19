@@ -1,4 +1,4 @@
-//! Desired WLAN slot planning, security mapping, and item outcome helpers for K155 SmartLink.
+//! Desired WLAN slot planning, security mapping, and item outcome helpers for SmartLink.
 
 use super::{
     state::{ExpectedSlotState, Ownership, PendingTransaction},
@@ -91,7 +91,7 @@ fn map_wlan_index(intent: &WlanIntent) -> Result<(u8, u32), String> {
     match intent.endpoint {
         EndpointRef::Ssid { radio: 2, slot } if (1..=4).contains(&slot) => Ok((2, slot)),
         EndpointRef::Ssid { radio: 5, slot } if (1..=4).contains(&slot) => Ok((5, slot + 4)),
-        _ => Err("K155 SmartLink requires radio 2/5 and slot 1..=4".into()),
+        _ => Err("HWTC SmartLink requires radio 2/5 and slot 1..=4".into()),
     }
 }
 
@@ -109,7 +109,7 @@ struct SecurityMapping<'a> {
 
 fn require_psk<'a>(key: Option<&'a str>, mode: &str) -> Result<&'a str, String> {
     key.filter(|k| (8..=63).contains(&k.len()))
-        .ok_or_else(|| format!("K155 SmartLink requires an 8..=63-byte key for {mode}"))
+        .ok_or_else(|| format!("HWTC SmartLink requires an 8..=63-byte key for {mode}"))
 }
 
 fn map_security<'a>(
@@ -172,7 +172,7 @@ fn map_security<'a>(
             pmf: 1,
             key: require_psk(key, "wpa2-psk/wpa3-sae")?,
         }),
-        None => Err("K155 SmartLink requires an explicit WLAN security mode".into()),
+        None => Err("HWTC SmartLink requires an explicit WLAN security mode".into()),
     }
 }
 
@@ -218,7 +218,7 @@ pub(super) fn compile_plan<'a>(
                 item.id.clone(),
                 item.kind,
                 item.service_type.clone(),
-                "K155 SmartLink only provisions WLAN items; WAN/port-binding unsupported".into(),
+                "HWTC SmartLink only provisions WLAN items; WAN/port-binding unsupported".into(),
             ));
             continue;
         }
@@ -249,7 +249,7 @@ pub(super) fn compile_plan<'a>(
                 item.id.clone(),
                 item.kind,
                 item.service_type.clone(),
-                format!("K155 did not report WLAN instance {wlan_index}"),
+                format!("SmartLink device did not report WLAN instance {wlan_index}"),
             ));
             continue;
         }

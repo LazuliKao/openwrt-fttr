@@ -97,8 +97,9 @@ fn capabilities_offline_queries_agree_without_controller_initialization() {
         provisioning.iter().any(|a| a["id"] == "hl202-mqtt"),
         cfg!(all(feature = "device-hl202", feature = "mqtt"))
     );
+    assert!(!provisioning.iter().any(|a| a["id"] == "k155-smartlink"));
     assert_eq!(
-        provisioning.iter().any(|a| a["id"] == "k155-smartlink"),
+        provisioning.iter().any(|a| a["id"] == "hwtc-smartlink"),
         cfg!(all(feature = "device-hwtc", feature = "smartlink"))
     );
     assert_eq!(

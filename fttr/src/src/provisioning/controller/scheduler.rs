@@ -182,7 +182,7 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
             online.contains(&d.optical_sn),
             time,
         );
-        if d.uses_k155_smartlink() {
+        if d.uses_hwtc_smartlink() {
             c.smartlink.insert(d.id.clone(), smartlink_status.clone());
         } else {
             c.smartlink.remove(&d.id);
@@ -215,7 +215,7 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
         if d.backend_kind() == Backend::Command {
             let reachable = if d.uses_openwrt_omci() {
                 online.contains(&d.optical_sn)
-            } else if d.uses_k155_smartlink() {
+            } else if d.uses_hwtc_smartlink() {
                 smartlink_status["state"] == "online"
             } else {
                 mqtt_reachable

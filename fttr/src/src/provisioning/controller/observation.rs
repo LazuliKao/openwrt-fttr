@@ -70,7 +70,7 @@ impl Controller {
         if d.uses_openwrt_omci() {
             return crate::provisioning::openwrt_omci::has_recoverable_tx(d);
         }
-        if d.uses_k155_smartlink() {
+        if d.uses_hwtc_smartlink() {
             return crate::devices::smartlink_has_recoverable_tx(&d.optical_sn);
         }
         if d.provisioning_adapter == "hl202-mqtt" {
@@ -81,11 +81,11 @@ impl Controller {
     }
 
     fn supports_command_recovery(d: &Device) -> bool {
-        d.provisioning_adapter == "hl202-mqtt" || d.uses_openwrt_omci() || d.uses_k155_smartlink()
+        d.provisioning_adapter == "hl202-mqtt" || d.uses_openwrt_omci() || d.uses_hwtc_smartlink()
     }
 
     fn supports_command_observation(d: &Device) -> bool {
-        d.provisioning_adapter == "hl202-mqtt" || d.uses_k155_smartlink()
+        d.provisioning_adapter == "hl202-mqtt" || d.uses_hwtc_smartlink()
     }
 
     pub(super) fn recover_selected(&mut self, target: &str, apply: bool) -> Result<u64, String> {
@@ -109,8 +109,8 @@ impl Controller {
         {
             return Err("HL202 transaction recovery not compiled".into());
         }
-        if d.uses_k155_smartlink() && !cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
-            return Err("K155 SmartLink transaction recovery not compiled".into());
+        if d.uses_hwtc_smartlink() && !cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
+            return Err("HWTC SmartLink transaction recovery not compiled".into());
         }
         if self.operations.contains_key(&d.id)
             || self.resets.blocks(&d.optical_sn)
@@ -119,7 +119,7 @@ impl Controller {
             return Err("active operation, reset, or authorization blocks recovery".into());
         }
         if !d.uses_openwrt_omci() && !self.business_ready(d) {
-            return Err(if d.uses_k155_smartlink() {
+            return Err(if d.uses_hwtc_smartlink() {
                 "waiting for a fresh authorized SmartLink session".into()
             } else {
                 "waiting for a fresh authorized MQTT binding".into()
@@ -174,7 +174,7 @@ impl Controller {
                 return Err("active operation or reset blocks recovery".into());
             }
             if !d.uses_openwrt_omci() && !self.business_ready(d) {
-                return Err(if d.uses_k155_smartlink() {
+                return Err(if d.uses_hwtc_smartlink() {
                     "waiting for a fresh authorized SmartLink session".into()
                 } else {
                     "waiting for a fresh authorized MQTT binding".into()
@@ -216,8 +216,8 @@ impl Controller {
         {
             return Err("HL202 recovery observation not compiled".into());
         }
-        if d.uses_k155_smartlink() && !cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
-            return Err("K155 SmartLink recovery observation not compiled".into());
+        if d.uses_hwtc_smartlink() && !cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
+            return Err("HWTC SmartLink recovery observation not compiled".into());
         }
         if self.operations.contains_key(&d.id)
             || self.resets.blocks(&d.optical_sn)
@@ -226,7 +226,7 @@ impl Controller {
             return Err("active operation, reset, or authorization blocks observation".into());
         }
         if !self.business_ready(d) {
-            return Err(if d.uses_k155_smartlink() {
+            return Err(if d.uses_hwtc_smartlink() {
                 "waiting for a fresh authorized SmartLink session".into()
             } else {
                 "waiting for a fresh authorized MQTT binding".into()

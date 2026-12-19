@@ -820,13 +820,13 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         }
         let mut network_ids = Vec::new();
         let mut bindings = Vec::new();
-        if d.get("provisioning_adapter") == crate::adapters::provisioning::K155_SMARTLINK
+        if fttr_core::adapters::is_hwtc_smartlink(d.get("provisioning_adapter"))
             && all
                 .iter()
                 .any(|(_, s)| s.kind == "network" && s.get("template") == template_id)
         {
             return Err(format!(
-                "{device}: k155-smartlink supports WLAN provisioning only; WAN networks are unsupported"
+                "{device}: HWTC SmartLink supports WLAN provisioning only; WAN networks are unsupported"
             ));
         }
         for (id, s) in all
@@ -1254,7 +1254,7 @@ mod tests {
                     );
                 }
             }
-            if !device.uses_openwrt_omci() && !device.uses_k155_smartlink() {
+            if !device.uses_openwrt_omci() && !device.uses_hwtc_smartlink() {
                 crate::cwmp::compiler::compile_device(device, &endpoints);
             }
         }
@@ -2081,11 +2081,12 @@ mod tests {
 
     #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
     #[test]
-    fn k155_smartlink_compiles_wlan_only_and_rejects_wan_networks() {
-        let wlan_only = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'k155'\n option optical_sn 'HWTC0000CAFE'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'k155-smartlink'\n option group 'g'\nconfig wifi 'w2'\n option template 't'\n option ssid 'SmartLink2G'\n option radio '2g'\n option security 'wpa2-psk'\n option key 'fixture-pass'\nconfig wifi 'w5'\n option template 't'\n option ssid 'SmartLink5G'\n option radio '5g'\n option security 'wpa2-psk'\n option key 'fixture-pass'";
+    fn hwtc_smartlink_compiles_wlan_only_and_rejects_wan_networks() {
+        let wlan_only = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'hwtc'\n option optical_sn 'HWTC0000CAFE'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'hwtc-smartlink'\n option group 'g'\nconfig wifi 'w2'\n option template 't'\n option ssid 'SmartLink2G'\n option radio '2g'\n option security 'wpa2-psk'\n option key 'fixture-pass'\nconfig wifi 'w5'\n option template 't'\n option ssid 'SmartLink5G'\n option radio '5g'\n option security 'wpa2-psk'\n option key 'fixture-pass'";
         let cfg = compile(wlan_only).unwrap();
         let d = &cfg.devices[0];
         assert_eq!(d.backend(), "command");
+        assert!(d.uses_hwtc_smartlink());
         assert!(!d.cwmp_enabled());
         assert_eq!(d.items.len(), 2);
         assert!(d
@@ -2097,12 +2098,13 @@ mod tests {
             "{wlan_only}\nconfig network 'wan'\n option template 't'\n option vlan '100'\n list service_list 'INTERNET'"
         );
         assert!(compile(&with_wan).is_err());
+        assert!(compile(&wlan_only.replace("hwtc-smartlink", "k155-smartlink")).is_err());
     }
 
     #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
     #[test]
-    fn k155_smartlink_adapter_is_rejected_without_feature() {
-        let wlan_only = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'k155'\n option optical_sn 'HWTC0000CAFE'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'k155-smartlink'\n option group 'g'";
+    fn hwtc_smartlink_adapter_is_rejected_without_feature() {
+        let wlan_only = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'hwtc'\n option optical_sn 'HWTC0000CAFE'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'hwtc-smartlink'\n option group 'g'";
         assert!(compile(wlan_only).is_err());
     }
 

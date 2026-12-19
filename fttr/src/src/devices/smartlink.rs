@@ -1,4 +1,4 @@
-//! Feature-gated SmartLink subsystem and K155 SmartLink adapter facade.
+//! Feature-gated SmartLink subsystem and HWTC sub-gateway adapter facade.
 
 pub(crate) fn smartlink_configure(cfg: &crate::provisioning::model::SmartLinkConfig) {
     #[cfg(feature = "smartlink")]
@@ -83,7 +83,7 @@ pub(crate) fn smartlink_upload_cert(
 pub(crate) fn smartlink_inspect(optical_sn: &str) -> fttr_api::SubGatewaySmartLinkSnapshot {
     #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
     {
-        super::hwtc::k155::inspect::query_smartlink(optical_sn)
+        super::hwtc::subgateway::inspect::query_smartlink(optical_sn)
     }
     #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
     {
@@ -107,7 +107,7 @@ pub(crate) fn smartlink_inspect(optical_sn: &str) -> fttr_api::SubGatewaySmartLi
 pub(crate) fn smartlink_has_recoverable_tx(optical_sn: &str) -> bool {
     #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
     {
-        super::hwtc::k155::provisioning::has_recoverable_tx(optical_sn)
+        super::hwtc::subgateway::provisioning::has_recoverable_tx(optical_sn)
     }
     #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
     {
@@ -119,7 +119,7 @@ pub(crate) fn smartlink_has_recoverable_tx(optical_sn: &str) -> bool {
 pub(crate) fn smartlink_wlan_modes() -> Vec<&'static str> {
     #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
     {
-        super::hwtc::k155::provisioning::SMARTLINK_WLAN_MODES.to_vec()
+        super::hwtc::subgateway::provisioning::SMARTLINK_WLAN_MODES.to_vec()
     }
     #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
     {
@@ -133,7 +133,7 @@ pub(crate) async fn observe_smartlink(
 ) -> Result<serde_json::Value, crate::provisioning::command::Failure> {
     #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
     {
-        super::hwtc::k155::provisioning::observe(device, epoch).await
+        super::hwtc::subgateway::provisioning::observe(device, epoch).await
     }
     #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
     {
@@ -150,7 +150,8 @@ pub(crate) async fn recover_smartlink(
 ) -> Result<serde_json::Value, crate::provisioning::command::Failure> {
     #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
     {
-        super::hwtc::k155::provisioning::recover_pending(device, apply, operation_id, epoch).await
+        super::hwtc::subgateway::provisioning::recover_pending(device, apply, operation_id, epoch)
+            .await
     }
     #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
     {
@@ -169,8 +170,15 @@ pub(crate) async fn run_smartlink(
 ) -> Result<serde_json::Value, crate::provisioning::command::Failure> {
     #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
     {
-        super::hwtc::k155::provisioning::run(device, apply, full, revision, operation_id, epoch)
-            .await
+        super::hwtc::subgateway::provisioning::run(
+            device,
+            apply,
+            full,
+            revision,
+            operation_id,
+            epoch,
+        )
+        .await
     }
     #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
     {

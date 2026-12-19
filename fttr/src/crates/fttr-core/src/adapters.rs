@@ -61,7 +61,10 @@ pub fn bootstrap() -> Vec<AdapterCapability> {
 
 pub const OPENWRT_OMCI: &str = "openwrt-omci";
 pub const HL202_MQTT: &str = "hl202-mqtt";
-pub const K155_SMARTLINK: &str = "k155-smartlink";
+pub const HWTC_SMARTLINK: &str = "hwtc-smartlink";
+pub fn is_hwtc_smartlink(id: &str) -> bool {
+    id == HWTC_SMARTLINK
+}
 
 pub fn provisioning() -> Vec<AdapterCapability> {
     let mut entries = vec![
@@ -82,8 +85,8 @@ pub fn provisioning() -> Vec<AdapterCapability> {
     }
     if cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
         entries.push(AdapterCapability {
-            id: K155_SMARTLINK,
-            name: "HWTC K155 SmartLink (WLAN)",
+            id: HWTC_SMARTLINK,
+            name: "HWTC sub-gateway SmartLink (WLAN)",
         });
     }
     if cfg!(feature = "acs") {
@@ -133,5 +136,13 @@ mod tests {
                 feature = "mqtt"
             ))
         );
+        let provisioning = provisioning();
+        assert!(is_hwtc_smartlink(HWTC_SMARTLINK));
+        assert_eq!(
+            provisioning.iter().any(|entry| entry.id == HWTC_SMARTLINK),
+            cfg!(all(feature = "device-hwtc", feature = "smartlink"))
+        );
+        assert!(!is_hwtc_smartlink("k155-smartlink"));
+        assert!(!is_hwtc_smartlink("other-smartlink"));
     }
 }

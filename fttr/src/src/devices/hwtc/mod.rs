@@ -3,6 +3,8 @@ mod bridge;
 pub mod cwmp;
 pub mod k155;
 pub mod service;
+#[cfg(feature = "smartlink")]
+pub(crate) mod subgateway;
 pub mod v152;
 pub(crate) use k155::ploam::is_private_message_id as is_private_ploam_message;
 pub(crate) use k155::ploam::manager::PrivatePloamManager;

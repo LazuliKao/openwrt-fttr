@@ -1,10 +1,11 @@
-//! Persisted redacted ownership and pending-transaction state for K155 SmartLink provisioning.
+//! Persisted redacted ownership and pending-transaction state for SmartLink provisioning.
 
 use crate::provisioning::{model::ItemKind, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+// Retain the original path so existing ownership and pending transactions survive upgrades.
 pub(super) const STATE_DIR: &str = "/etc/fttr/k155-smartlink";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -103,21 +104,22 @@ pub(super) fn state_path(device: &crate::provisioning::model::Device) -> String 
 
 pub(super) fn load_ownership(path: &str) -> Result<Ownership, String> {
     match storage::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|err| format!("corrupt K155 SmartLink state: {err}")),
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|err| format!("corrupt SmartLink state: {err}"))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Ownership {
             schema_version: 1,
             ..Ownership::default()
         }),
-        Err(err) => Err(format!("read K155 SmartLink state: {err}")),
+        Err(err) => Err(format!("read SmartLink state: {err}")),
     }
 }
 
 pub(super) fn save_ownership(path: &str, ownership: &Ownership) -> Result<(), String> {
-    let bytes = serde_json::to_vec(ownership)
-        .map_err(|err| format!("serialize K155 SmartLink state: {err}"))?;
+    let bytes =
+        serde_json::to_vec(ownership).map_err(|err| format!("serialize SmartLink state: {err}"))?;
     storage::write_atomic(path, &bytes, true)
-        .map_err(|err| format!("persist K155 SmartLink state: {err}"))
+        .map_err(|err| format!("persist SmartLink state: {err}"))
 }
 
 pub(super) fn record_owned_slots(owned: &mut Ownership, expected: &[ExpectedSlotState]) {

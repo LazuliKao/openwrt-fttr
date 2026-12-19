@@ -310,15 +310,15 @@ impl Device {
     pub(crate) fn uses_openwrt_omci(&self) -> bool {
         self.provisioning_adapter == crate::adapters::provisioning::OPENWRT_OMCI
     }
-    pub(crate) fn uses_k155_smartlink(&self) -> bool {
-        self.provisioning_adapter == crate::adapters::provisioning::K155_SMARTLINK
+    pub(crate) fn uses_hwtc_smartlink(&self) -> bool {
+        fttr_core::adapters::is_hwtc_smartlink(&self.provisioning_adapter)
     }
     pub fn backend_kind(&self) -> Backend {
         match self.provisioning_adapter.as_str() {
             "none" => Backend::Disabled,
             "hl202-mqtt"
             | crate::adapters::provisioning::OPENWRT_OMCI
-            | crate::adapters::provisioning::K155_SMARTLINK => Backend::Command,
+            | crate::adapters::provisioning::HWTC_SMARTLINK => Backend::Command,
             _ => Backend::Acs, // ACS identifiers are validated by the configuration compiler.
         }
     }
@@ -540,8 +540,9 @@ mod backend_tests {
         assert_eq!(device.backend(), "acs");
         device.omci_adapter = "hwtc".into();
         assert_eq!(device.backend(), "acs");
-        device.provisioning_adapter = crate::adapters::provisioning::K155_SMARTLINK.into();
+        device.provisioning_adapter = crate::adapters::provisioning::HWTC_SMARTLINK.into();
         assert_eq!(device.backend(), "command");
+        assert!(device.uses_hwtc_smartlink());
         assert!(!device.cwmp_enabled());
     }
 }

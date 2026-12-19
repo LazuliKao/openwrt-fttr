@@ -10,8 +10,24 @@ use serde::{Deserialize, Serialize};
 pub enum SubGatewayAdapter {
     #[serde(rename = "hl202-mqtt")]
     Hl202Mqtt,
-    #[serde(rename = "k155-smartlink")]
-    K155Smartlink,
+    #[serde(rename = "hwtc-smartlink")]
+    HwtcSmartlink,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubGatewayAdapter;
+
+    #[test]
+    fn hwtc_smartlink_uses_generic_wire_identifier() {
+        let value = serde_json::to_string(&SubGatewayAdapter::HwtcSmartlink).unwrap();
+        assert_eq!(value, "\"hwtc-smartlink\"");
+        assert_eq!(
+            serde_json::from_str::<SubGatewayAdapter>(&value).unwrap(),
+            SubGatewayAdapter::HwtcSmartlink
+        );
+        assert!(serde_json::from_str::<SubGatewayAdapter>("\"k155-smartlink\"").is_err());
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

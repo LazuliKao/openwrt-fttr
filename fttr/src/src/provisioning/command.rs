@@ -102,7 +102,7 @@ impl Job {
             reboot_from.is_some(),
             Duration::from_secs(100),
             async move {
-                if let Some(epoch) = auth_epoch.filter(|_| device.uses_k155_smartlink()) {
+                if let Some(epoch) = auth_epoch.filter(|_| device.uses_hwtc_smartlink()) {
                     if reboot_from.is_some() {
                         return Err(
                             "SmartLink recovery restart observation is not supported yet".into(),
@@ -165,7 +165,7 @@ impl Job {
                 .await
                 .map_err(|_| Failure::uncertain("OpenWrt OMCI recovery executor terminated"))?;
             }
-            if device.uses_k155_smartlink() {
+            if device.uses_hwtc_smartlink() {
                 let epoch =
                     auth_epoch.ok_or_else(|| Failure::from("OMCI authentication pending"))?;
                 return crate::omci_auth::execution_scope(
@@ -214,7 +214,7 @@ impl Job {
                 .map_err(|_| Failure::uncertain("OpenWrt OMCI executor terminated"))?
             });
         }
-        if device.uses_k155_smartlink() {
+        if device.uses_hwtc_smartlink() {
             return Self::spawn(apply, Duration::from_secs(8 * 60), async move {
                 let epoch =
                     auth_epoch.ok_or_else(|| Failure::from("OMCI authentication pending"))?;
