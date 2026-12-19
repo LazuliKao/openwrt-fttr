@@ -1388,9 +1388,8 @@ fn data_path(
     let res = resources.onu(id).ok();
     let vlan_id = match super::fpga::active_generation() {
         super::fpga::FpgaGeneration::PangoGen1 => Some(vport::pango_vid(id)),
-        super::fpga::FpgaGeneration::CaneGen2 | super::fpga::FpgaGeneration::Umm1001mAsic => {
-            Some(vport::INNER_CTAG_VID)
-        }
+        super::fpga::FpgaGeneration::Umm1001mAsic => Some(vport::outer_vid(id)),
+        super::fpga::FpgaGeneration::CaneGen2 => Some(vport::INNER_CTAG_VID),
     };
     let port = sample
         .and_then(|s| s.ports.get(&id))
