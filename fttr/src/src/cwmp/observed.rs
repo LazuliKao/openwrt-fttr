@@ -107,4 +107,19 @@ mod tests {
         assert!(protected(&values, connection));
         assert!(!protected(&values[..2], connection));
     }
+
+    #[test]
+    fn shared_service_list_ignores_contract_with_missing_tag_field_unless_tr069() {
+        let connection =
+            "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1.";
+        let tagged_internet = vec![
+            json!({"name":format!("{connection}X_CMCC_ServiceList"),"value":"INTERNET"}),
+            json!({"name":format!("{connection}X_CMCC_VLANIDMark"),"value":"100"}),
+        ];
+        assert!(!protected(&tagged_internet, connection));
+
+        let tr069_without_tag =
+            vec![json!({"name":format!("{connection}X_CMCC_ServiceList"),"value":"TR069"})];
+        assert!(protected(&tr069_without_tag, connection));
+    }
 }

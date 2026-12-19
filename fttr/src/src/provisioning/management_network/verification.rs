@@ -150,8 +150,7 @@ pub(super) fn dhcp_range_matches(d: &Desired, interface: &str, text: &str) -> bo
     let mask = u32::MAX << (32 - d.prefix);
     let network = u32::from(d.address.parse::<Ipv4Addr>().unwrap()) & mask;
     let start = Ipv4Addr::from(network + d.start).to_string();
-    // OpenWrt /bin/ipcalc.sh computes end = start + limit (inclusive endpoint).
-    let end = Ipv4Addr::from(network + d.start + d.limit).to_string();
+    let end = Ipv4Addr::from(network + d.start + d.limit - 1).to_string();
     let mask = Ipv4Addr::from(mask).to_string();
     text.lines()
         .filter_map(|l| l.trim().strip_prefix("dhcp-range="))

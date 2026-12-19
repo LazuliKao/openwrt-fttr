@@ -5,7 +5,54 @@ use super::{acs, config::Device};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 const ROOT: &str = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
+static ACTIVE_TRANSITIONAL: OnceLock<Mutex<BTreeMap<String, BTreeMap<String, Owned>>>> =
+    OnceLock::new();
+#[derive(Clone)]
+struct ActiveLease(String);
+impl Drop for ActiveLease {
+    fn drop(&mut self) {
+        clear_active_transitional(&self.0);
+    }
+}
+fn active_transitional() -> &'static Mutex<BTreeMap<String, BTreeMap<String, Owned>>> {
+    ACTIVE_TRANSITIONAL.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+fn clear_active_transitional(id: &str) {
+    active_transitional()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+}
+fn sync_active_transitional(id: &str, owned: &BTreeMap<String, Owned>, active: bool) {
+    if !active {
+        clear_active_transitional(id);
+        return;
+    }
+    let transitional: BTreeMap<_, _> = owned
+        .iter()
+        .filter(|(_, entry)| {
+            !matches!(
+                entry.state,
+                WanOwnershipState::Ready | WanOwnershipState::Protected
+            )
+        })
+        .map(|(k, entry)| {
+            let mut entry = entry.clone();
+            entry.baseline = None;
+            (k.clone(), entry)
+        })
+        .collect();
+    let mut guard = active_transitional()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if transitional.is_empty() {
+        guard.remove(id);
+    } else {
+        guard.insert(id.into(), transitional);
+    }
+}
 fn registry_path(id: &str) -> String {
     super::runtime_store::Record::Wan.path(id)
 }
@@ -36,29 +83,24 @@ pub fn load(id: &str) -> Result<Option<BTreeMap<String, Owned>>, String> {
     }
     Ok(Some(owned))
 }
-/// Admission view for an active lifecycle RPC. Unlike restart recovery, the
-/// current operation's transitional ownership entry (Deleting / AddingChild /
-/// AddingParent / DiscoveringChild) is valid authority while ACS queues the
-/// corresponding DeleteObject/AddObject. Restart recovery still uses `load()`,
-/// which excludes transitional states.
+/// Admission view for an active lifecycle RPC. Combines persisted ownership from
+/// `load()` (which excludes transitional states on disk) with in-process active
+/// transitional entries for the currently running `Reconciler`. After a restart,
+/// the in-process table is empty, so stale transitional states never authorize writes.
 pub(super) fn admission(id: &str) -> Result<Option<BTreeMap<String, Owned>>, String> {
-    let path = registry_path(id);
-    let text = match super::storage::read_to_string(path) {
-        Ok(v) => v,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("read WAN ownership: {e}")),
-    };
-    let v: Value =
-        serde_json::from_str(&text).map_err(|e| format!("invalid WAN ownership: {e}"))?;
-    if v["cwmp_id"] != id {
-        return Err("WAN ownership identity mismatch".into());
+    let mut owned = load(id)?;
+    let transitional = active_transitional()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .cloned();
+    if let Some(transitional) = transitional {
+        let map = owned.get_or_insert_with(BTreeMap::new);
+        for (k, v) in transitional {
+            map.insert(k, v);
+        }
     }
-    let mut owned: BTreeMap<String, Owned> = serde_json::from_value(v["owned"].clone())
-        .map_err(|e| format!("invalid WAN ownership records: {e}"))?;
-    for entry in owned.values_mut() {
-        entry.baseline = None;
-    }
-    Ok(Some(owned))
+    Ok(owned)
 }
 // Import ownership from the old controller checkpoint without replacing a newer
 // registry. Until discovery refreshes classification, protect every parent.
@@ -75,6 +117,7 @@ pub(super) fn migrate_legacy(id: &str, owned: &BTreeMap<String, Owned>) -> Resul
 }
 #[cfg(not(test))]
 pub fn reset(id: &str) -> Result<(), String> {
+    clear_active_transitional(id);
     super::storage::remove_registry(&registry_path(id))
 }
 #[cfg(feature = "acs")]
@@ -123,6 +166,7 @@ pub struct Reconciler {
     priorities: BTreeMap<u32, u32>,
     final_started: bool,
     final_apply: bool,
+    active_lease: Option<Arc<ActiveLease>>,
 }
 impl Reconciler {
     pub(super) fn progress(&self) -> (WanPhase, Option<u64>, bool, usize, usize, bool) {
@@ -157,6 +201,7 @@ impl Reconciler {
             priorities: BTreeMap::new(),
             final_started: false,
             final_apply: false,
+            active_lease: None,
         }
     }
     pub fn begin_final_verification(&mut self, apply: bool) -> bool {
@@ -184,6 +229,9 @@ impl Reconciler {
         self.submit(device);
     }
     fn submit(&mut self, device: &Device) {
+        if self.active_lease.is_none() {
+            self.active_lease = Some(Arc::new(ActiveLease(device.cwmp_id.clone())));
+        }
         if self.save(&device.cwmp_id).is_err() {
             self.fail(
                 device,
@@ -226,6 +274,7 @@ impl Reconciler {
         self.submission = None;
         self.current = None;
         self.stage = WanPhase::Next;
+        clear_active_transitional(&device.cwmp_id);
     }
     pub fn tick(
         &mut self,
@@ -1105,10 +1154,12 @@ impl Reconciler {
         let owned: BTreeMap<_, _> = self
             .owned
             .iter()
-            // Persist transitional ownership states too: an active DeleteObject/AddObject
-            // is authorized by ACS protect_management() reading this file while the entry
-            // is Deleting/AddingChild. load() filters non-Ready/Protected entries after
-            // restart, so transient state still never becomes restart ownership proof.
+            .filter(|(_, entry)| {
+                matches!(
+                    entry.state,
+                    WanOwnershipState::Ready | WanOwnershipState::Protected
+                )
+            })
             .map(|(id, entry)| {
                 let mut entry = entry.clone();
                 entry.baseline = None;
@@ -1119,7 +1170,10 @@ impl Reconciler {
             json!({"cwmp_id":id,"owned":owned,"protected_parents":protected_parents}).to_string();
         let path = registry_path(id);
         super::storage::write_atomic(&path, text.as_bytes(), true)
-            .map_err(|e| format!("persist WAN ownership: {e}"))
+            .map_err(|e| format!("persist WAN ownership: {e}"))?;
+        let active = self.submission.is_some() || self.task.is_some();
+        sync_active_transitional(id, &self.owned, active);
+        Ok(())
     }
 }
 fn classification_names(
@@ -1604,6 +1658,97 @@ mod tests {
         super::super::controller::RPC.with(|rpc| {
             assert_eq!(rpc.borrow().1, vec![json!({"op":"task","id":7})]);
         });
+    }
+
+    #[test]
+    fn transitional_state_authorizes_only_while_active_in_process_and_not_after_restart() {
+        let mut d = device();
+        d.cwmp_id = "wan-transitional-admission-test".into();
+        let _ = super::super::storage::remove_registry(&registry_path(&d.cwmp_id));
+        responses(vec![json!({"id":11}), json!({"id":12})]);
+
+        let adding_child = Owned {
+            parent: 4,
+            connection: 0,
+            state: WanOwnershipState::AddingChild,
+            service_list: "INTERNET".into(),
+            kind: ip_kind(),
+            baseline: None,
+        };
+        let deleting = Owned {
+            parent: 5,
+            connection: 2,
+            state: WanOwnershipState::Deleting,
+            service_list: "INTERNET".into(),
+            kind: ip_kind(),
+            baseline: None,
+        };
+        let mut r = Reconciler::new(
+            &d,
+            [
+                ("adding".into(), adding_child.clone()),
+                ("deleting".into(), deleting.clone()),
+            ]
+            .into(),
+            true,
+        );
+        r.queue(
+            &d,
+            "AddObject",
+            json!({"object": format!("{ROOT}4.WANIPConnection.")}),
+            WanPhase::AddingChild,
+        );
+
+        let active = admission(&d.cwmp_id).unwrap().unwrap();
+        assert!(active.contains_key("adding"));
+        assert!(active.contains_key("deleting"));
+        #[cfg(feature = "acs")]
+        {
+            assert!(super::super::policy::owns_business_wan(&d.cwmp_id, 4, None));
+            assert!(super::super::policy::owns_business_wan(
+                &d.cwmp_id,
+                5,
+                Some(("WANIPConnection", 2)),
+            ));
+        }
+
+        // Disk persistence must never retain transitional states.
+        let persisted = load(&d.cwmp_id).unwrap().unwrap();
+        assert!(persisted.is_empty());
+
+        // Dropping the reconciler (or restarting) revokes in-process transitional authority.
+        drop(r);
+        // Even if a stale transitional entry were present on disk, admission must reject it.
+        let stale_disk = json!({
+            "cwmp_id": d.cwmp_id,
+            "owned": {
+                "adding": adding_child,
+                "deleting": deleting,
+            },
+            "protected_parents": []
+        })
+        .to_string();
+        super::super::storage::write_atomic(
+            &registry_path(&d.cwmp_id),
+            stale_disk.as_bytes(),
+            true,
+        )
+        .unwrap();
+
+        let after_restart = admission(&d.cwmp_id).unwrap().unwrap();
+        assert!(after_restart.is_empty());
+        #[cfg(feature = "acs")]
+        {
+            assert!(!super::super::policy::owns_business_wan(
+                &d.cwmp_id, 4, None
+            ));
+            assert!(!super::super::policy::owns_business_wan(
+                &d.cwmp_id,
+                5,
+                Some(("WANIPConnection", 2)),
+            ));
+        }
+        let _ = super::super::storage::remove_registry(&registry_path(&d.cwmp_id));
     }
 }
 use crate::cwmp::transport::Command;
