@@ -38,6 +38,10 @@ pub(super) fn configure_profile(
         super::Profile::K155 => verify_equipment_id(&mut session, b"K155-11", "K155-11")?,
         super::Profile::Standard => {}
     }
+    // FTTR edge ONUs (K153-class) close the optic and stay silent for five
+    // minutes unless the OLT writes their OLT-type state (proprietary ME
+    // 65423). Probe once here; devices without the entity are a clean no-op.
+    let edge_olt_type = super::edge_olt_type::negotiate(&mut session)?;
     // Dispatch is vendor-wide by request. Confirm the live ONU-G vendor before
     // any profile writes; per-model topology still requires validation.
     // The live MIB exposes these ONU-created endpoints and priority queues.
@@ -55,6 +59,10 @@ pub(super) fn configure_profile(
     super::bridge::configure(&mut session, port, platform.resources().onu(id)?.alloc_id)?;
     if profile == super::Profile::V152 {
         super::v152::service::after_bridge(&mut session)?;
+    }
+    // The master repeats the OLT-type write after provisioning.
+    if edge_olt_type.is_some() {
+        super::edge_olt_type::apply(&mut session)?;
     }
     verify(&mut session, 256, 0, 0x8000, b"HWTC")?;
     println!("HWTC_SERVICE_READBACK_OK gem={port:04x}; data evidence still required");

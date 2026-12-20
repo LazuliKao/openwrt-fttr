@@ -1,6 +1,7 @@
 //! HWTC standard OMCI bridge service; proprietary shell management unavailable.
 mod bridge;
 pub mod cwmp;
+pub(crate) mod edge_olt_type;
 pub mod k155;
 pub mod service;
 #[cfg(feature = "smartlink")]
