@@ -24,7 +24,13 @@ impl OmciTransport for GetTransport {
     fn receive(&mut self) -> std::io::Result<Option<BaselineFrame>> {
         Ok(self.request.take().map(|request| {
             let mut payload = [0; 32];
-            payload[..5].copy_from_slice(&[self.result, 0, 0x40, self.octets[0], self.octets[1]]);
+            payload[..5].copy_from_slice(&[
+                self.result,
+                request.payload[0],
+                request.payload[1],
+                self.octets[0],
+                self.octets[1],
+            ]);
             BaselineFrame::new(request.transaction_id, 0x29, 263, 0x8001, payload)
         }))
     }
@@ -59,6 +65,43 @@ fn unavailable_when_receiver_reports_raw_zero_instead_of_zero_dbm() {
         Some("receiver_reports_no_measurement")
     );
     assert_eq!(evidence.raw, None);
+}
+
+#[test]
+fn unavailable_when_ani_g_reports_g988_unsupported_sentinel_0x8000() {
+    for mask in [0x0040u16, 0x0004u16] {
+        let mut session = OmciSession::new(GetTransport {
+            request: None,
+            result: 0,
+            octets: [0x80, 0x00],
+        });
+        let (value, evidence) = read(&mut session, (263, 0x8001, mask), true);
+        assert_eq!(value, None, "mask 0x{mask:04x} must reject 0x8000 sentinel");
+        assert_eq!(
+            evidence.reason.as_deref(),
+            Some("optical_measurement_unsupported")
+        );
+        assert_eq!(evidence.raw, None);
+    }
+}
+
+#[test]
+fn parse_rejects_g988_unsupported_sentinel_0x8000_but_keeps_min_valid() {
+    let sentinel = AttributeCodec::decode(
+        MeRegistry::get(263).unwrap(),
+        0x0040,
+        &[0x80, 0x00],
+        AttributeContext::GetResponse,
+    );
+    assert_eq!(parse(&sentinel, true), None);
+
+    let min_valid = AttributeCodec::decode(
+        MeRegistry::get(263).unwrap(),
+        0x0040,
+        &[0x80, 0x01],
+        AttributeContext::GetResponse,
+    );
+    assert_eq!(parse(&min_valid, true), Some((-65.534, "8001".into())));
 }
 
 #[test]

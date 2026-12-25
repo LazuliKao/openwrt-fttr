@@ -314,8 +314,15 @@ impl Collector {
             self.ani = None;
         }
         apply_cwmp_optical(&mut snapshot, self.id);
-        let responsive =
-            snapshot.uptime.is_some() || snapshot.rx.is_some() || snapshot.tx.is_some();
+        let responsive = snapshot.uptime.is_some()
+            || snapshot.rx.is_some()
+            || snapshot.tx.is_some()
+            || snapshot.measurements.values().any(|evidence| {
+                matches!(
+                    evidence.reason.as_deref(),
+                    Some("optical_measurement_unsupported" | "receiver_reports_no_measurement")
+                )
+            });
         if let Ok(mut cache) = cache().lock() {
             cache.insert(
                 self.id,
@@ -426,7 +433,15 @@ fn read(
     match session.with_timeout(Duration::from_secs(2), |session| {
         session.get_attributes(class, entity, mask)
     }) {
-        Ok(block) => match parse(&block, optical) {
+        Ok(block) => match parse_attribute(&block, optical) {
+            // ITU-T G.988 §9.2.1 reserves 0x8000 (-32768, i16::MIN) in ANI-G
+            // OpticalSignalLevel (0x0040) and TransmitOpticalLevel (0x0004) as
+            // "not supported / measurement unavailable". Converting it via
+            // / 500.0 produces a bogus -65.536 dBm reading and false alarms.
+            ParsedAttribute::UnsupportedOptical => (
+                None,
+                MeasurementEvidence::unavailable(source, unit, "optical_measurement_unsupported"),
+            ),
             // A raw RX value of 0 is not "0 dBm": it is what an ONU without
             // working DDM reports for an attribute it cannot measure. Passing
             // it through as a real reading makes the UI claim a dangerously
@@ -434,15 +449,15 @@ fn read(
             // threshold) and raise a bogus "optical input too strong" warning.
             // TX (mask 0x0004) keeps the raw value: a powered-down laser
             // legitimately reads 0 there.
-            Some((0.0, _)) if optical && mask == 0x0040 => (
+            ParsedAttribute::Observed(0.0, _) if optical && mask == 0x0040 => (
                 None,
                 MeasurementEvidence::unavailable(source, unit, "receiver_reports_no_measurement"),
             ),
-            Some((value, raw)) => (
+            ParsedAttribute::Observed(value, raw) => (
                 Some(value),
                 MeasurementEvidence::observed(source, unit, raw),
             ),
-            None => (
+            ParsedAttribute::Invalid => (
                 None,
                 MeasurementEvidence::unavailable(source, unit, "missing_or_invalid_attribute"),
             ),
@@ -454,16 +469,38 @@ fn read(
     }
 }
 
-fn parse(block: &AttributeBlock, optical: bool) -> Option<(f64, String)> {
+enum ParsedAttribute {
+    Observed(f64, String),
+    UnsupportedOptical,
+    Invalid,
+}
+
+fn parse_attribute(block: &AttributeBlock, optical: bool) -> ParsedAttribute {
     let [attribute] = block.attributes.as_slice() else {
-        return None;
+        return ParsedAttribute::Invalid;
     };
     let value = match (&attribute.value, optical) {
-        (AttributeValue::Signed { value }, true) => f64::from(i16::try_from(*value).ok()?) / 500.0,
+        (AttributeValue::Signed { value }, true) => {
+            let Ok(raw) = i16::try_from(*value) else {
+                return ParsedAttribute::Invalid;
+            };
+            if raw == i16::MIN {
+                return ParsedAttribute::UnsupportedOptical;
+            }
+            f64::from(raw) / 500.0
+        }
         (AttributeValue::Unsigned { value }, false) => f64::from(*value) / 100.0,
-        _ => return None,
+        _ => return ParsedAttribute::Invalid,
     };
-    Some((value, attribute.raw_hex.clone()))
+    ParsedAttribute::Observed(value, attribute.raw_hex.clone())
+}
+
+#[cfg(test)]
+fn parse(block: &AttributeBlock, optical: bool) -> Option<(f64, String)> {
+    match parse_attribute(block, optical) {
+        ParsedAttribute::Observed(value, raw) => Some((value, raw)),
+        ParsedAttribute::UnsupportedOptical | ParsedAttribute::Invalid => None,
+    }
 }
 
 #[cfg(test)]
