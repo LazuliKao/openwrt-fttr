@@ -2180,5 +2180,12 @@ pub(crate) mod tests {
             olt.bus().writes,
             vec![(0x41044, 0x0001_4bf0), (0x41045, 0), (0x41044, 0)]
         );
+
+        olt.bus_mut().writes.clear();
+        olt.send_ploam(&PloamFrame::gpon_assign_alloc_id(0, 257, true))
+            .unwrap();
+        assert_eq!(olt.read_reg(REG_PLOAM_TX_W0).unwrap(), 0x000a_1010);
+        assert_eq!(olt.read_reg(REG_PLOAM_TX_W1).unwrap(), 0x0100_0000);
+        assert_eq!(olt.read_reg(REG_PLOAM_TX_W2).unwrap(), 0x0000_0000);
     }
 }

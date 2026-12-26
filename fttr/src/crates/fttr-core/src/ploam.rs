@@ -91,6 +91,7 @@ pub const PLOAM_DISABLE_SERIAL_NUMBER: u8 = 0x06;
 pub const PLOAM_EXTENDED_BURST_LENGTH: u8 = 0x14;
 pub const PLOAM_ENCRYPTED_PORT_ID: u8 = 0x08;
 pub const PLOAM_REQUEST_PASSWORD: u8 = 0x09;
+pub const PLOAM_ASSIGN_ALLOC_ID: u8 = 0x0A;
 
 // ITU-T G.984.3 Standard Upstream PLOAM Message IDs
 pub const PLOAM_UPSTREAM_SERIAL_NUMBER: u8 = 0x01;
@@ -116,6 +117,17 @@ impl PloamFrame {
         payload[1] = onu_id >> 4;
         payload[2] = onu_id << 4;
         Self::new(onu_id, 0x0e, payload)
+    }
+
+    /// Standard ITU-T G.984.3 `Assign_Alloc-ID` (`0x0A`) downstream PLOAM frame.
+    /// Encodes the 12-bit Alloc-ID MSB-first in `payload[0..2]` (`alloc_id << 4`)
+    /// and sets `payload[2]` to `1` (GEM payload) when enabling or `0xff` when deallocating.
+    pub fn gpon_assign_alloc_id(onu_id: u8, alloc_id: u16, enable: bool) -> Self {
+        let mut payload = [0; 10];
+        payload[0] = ((alloc_id >> 4) & 0xff) as u8;
+        payload[1] = ((alloc_id & 0x0f) << 4) as u8;
+        payload[2] = if enable { 1 } else { 0xff };
+        Self::new(onu_id, PLOAM_ASSIGN_ALLOC_ID, payload)
     }
 
     pub fn new(onu_id: u8, message_id: u8, payload: [u8; 10]) -> Self {
@@ -204,5 +216,28 @@ impl PloamFrame {
         payload[0] = 0; // Main path, absolute equalization delay.
         payload[1..5].copy_from_slice(&delay_bits.to_be_bytes());
         Self::new(onu_id, PLOAM_ASSIGN_DELAY, payload)
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn gpon_assign_alloc_id_encodes_itu_g984_3_layout() {
+        let enable = PloamFrame::gpon_assign_alloc_id(0, 257, true);
+        let bytes = enable.to_bytes();
+        assert_eq!(bytes[0], 0x00);
+        assert_eq!(bytes[1], PLOAM_ASSIGN_ALLOC_ID);
+        assert_eq!(&bytes[2..5], &[0x10, 0x10, 0x01]);
+        assert_eq!(&bytes[5..12], &[0u8; 7]);
+        assert!(PloamFrame::from_bytes(&bytes).is_some());
+
+        let disable = PloamFrame::gpon_assign_alloc_id(2, 273, false);
+        let dbytes = disable.to_bytes();
+        assert_eq!(dbytes[0], 0x02);
+        assert_eq!(dbytes[1], PLOAM_ASSIGN_ALLOC_ID);
+        assert_eq!(&dbytes[2..5], &[0x11, 0x10, 0xff]);
+        assert!(PloamFrame::from_bytes(&dbytes).is_some());
     }
 }
