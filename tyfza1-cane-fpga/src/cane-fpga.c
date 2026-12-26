@@ -217,8 +217,9 @@ static int cane_poll_indirect_ready(struct cane_fpga *fpga, u32 ready_bit)
 			break;
 		usleep_range(20, 40);
 	}
-	/* A stale word could make an empty ONU slot appear online. */
-	if (fpga->is_asic && ready_bit == CANE_IND_READY_408)
+	/* A stale word could make an empty ONU slot appear online or misreport DBA. */
+	if (fpga->is_asic &&
+	    (ready_bit == CANE_IND_READY_408 || ready_bit == CANE_IND_READY_410))
 		return -ETIMEDOUT;
 	dev_warn_once(fpga->dev,
 		      "indirect GPON SRAM ready bit 0x%x did not assert (status=0x%08x); continuing with raw readback\n",
@@ -319,11 +320,13 @@ static int cane_reg_read_locked(struct cane_fpga *fpga, u32 addr, u32 *val)
 		return ret;
 	}
 
-	/* UMM1001M (0x24022300) returns zero on the 0x408xx trigger
-	 * read. Fetch the ONU table word from 0x40073 after ACK under
-	 * the same lock. Leave the other ASIC windows unchanged.
+	/* UMM1001M (0x24022300) returns zero on 0x408xx and 0x410xx trigger
+	 * reads. Fetch the indirect readback word from 0x40073 / 0x40074
+	 * after ACK under the same lock. Leave 0x404xx unchanged.
 	 */
-	if (cane_detect_asic_locked(fpga) && ready_bit != CANE_IND_READY_408)
+	if (cane_detect_asic_locked(fpga) &&
+	    ready_bit != CANE_IND_READY_408 &&
+	    ready_bit != CANE_IND_READY_410)
 		return cane_pango_sram_read_locked(fpga, addr, ready_bit, val);
 
 	if (cane_is_gen1_direct_sram(fpga)) {
