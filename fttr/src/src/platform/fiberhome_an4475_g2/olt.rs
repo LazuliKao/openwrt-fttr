@@ -320,7 +320,9 @@ impl<B: Bus> FslOltSession<B> {
             fsl.write(RegisterSpace::Register, BMP_CFG_SN_REQ, 0, &words)?;
             fsl.read_into(RegisterSpace::Register, BMP_CFG_SN_REQ, 0, &mut words)?;
             if (words[0] & SN_REQ_EN_2P5 != 0) != enabled {
-                return Err(io::Error::other("GSPON symmetric discovery readback mismatch"));
+                return Err(io::Error::other(
+                    "GSPON symmetric discovery readback mismatch",
+                ));
             }
         }
         Ok(())
