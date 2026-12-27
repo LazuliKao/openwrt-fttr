@@ -411,6 +411,16 @@ pub(crate) fn ipc_handler(
                 result.unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
             let _ = serde_json::to_writer(&mut stream, &response);
             let _ = stream.write_all(b"\n");
+        } else if let Some(request) = line.strip_prefix("OMCI_MAILBOX ") {
+            let result = serde_json::from_str::<crate::controller::omci_mailbox::Command>(request)
+                .map_err(std::io::Error::other)
+                .and_then(|command| {
+                    crate::controller::omci_mailbox::dispatch(command, &services, &stream)
+                });
+            let response =
+                result.unwrap_or_else(|error| serde_json::json!({"status": "error", "error": error.to_string()}));
+            let _ = serde_json::to_writer(&mut stream, &response);
+            let _ = stream.write_all(b"\n");
         } else if let Some(request) = line.strip_prefix("MIB ") {
             let request = request.to_string();
             let result = serde_json::from_str::<super::inventory::MibCommand>(&request)

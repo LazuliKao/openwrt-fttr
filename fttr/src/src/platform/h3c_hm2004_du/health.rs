@@ -365,9 +365,16 @@ fn run(
                     }
                 }
                 super::inventory::WorkerRequest::OmciMailbox(request) => {
-                    let _ = request.reply.send(Err(io::Error::other(
-                        "OMCI mailbox is unavailable on this platform",
-                    )));
+                    let cancel = cancellation
+                        .clone()
+                        .unwrap_or_else(|| std::sync::Arc::new(AtomicBool::new(false)));
+                    let result = crate::controller::omci_mailbox::execute(platform, &request, cancel);
+                    let responsive = result.is_ok();
+                    let _ = request.reply.send(result);
+                    // A successful mailbox exchange is fresh OMCI liveness evidence
+                    // (like a completed MIB upload). Resume health GETs immediately so
+                    // the carrier lease is not dropped while V0 snapshot transfers run.
+                    next_get = resume_after_omci(&mut last_get, &mut watchdog_start, responsive);
                 }
                 super::inventory::WorkerRequest::Fec(request) => {
                     let result = super::fec::run(platform, &request, cancellation.clone());
