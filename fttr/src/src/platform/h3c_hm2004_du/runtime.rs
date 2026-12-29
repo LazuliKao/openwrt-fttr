@@ -445,8 +445,9 @@ pub(crate) fn ipc_handler(
                 .and_then(|command| {
                     crate::controller::omci_mailbox::dispatch(command, &services, &stream)
                 });
-            let response =
-                result.unwrap_or_else(|error| serde_json::json!({"status": "error", "error": error.to_string()}));
+            let response = result.unwrap_or_else(
+                |error| serde_json::json!({"status": "error", "error": error.to_string()}),
+            );
             let _ = serde_json::to_writer(&mut stream, &response);
             let _ = stream.write_all(b"\n");
         } else if let Some(request) = line.strip_prefix("MIB ") {
