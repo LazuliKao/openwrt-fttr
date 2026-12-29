@@ -308,7 +308,7 @@ impl ConnectionRequest {
 
 impl Device {
     pub(crate) fn uses_openwrt_omci(&self) -> bool {
-        self.provisioning_adapter == crate::adapters::provisioning::OPENWRT_OMCI
+        crate::adapters::provisioning::is_openwrt_omci(&self.provisioning_adapter)
     }
     pub(crate) fn uses_hwtc_smartlink(&self) -> bool {
         fttr_core::adapters::is_hwtc_smartlink(&self.provisioning_adapter)
@@ -318,6 +318,7 @@ impl Device {
             "none" => Backend::Disabled,
             "hl202-mqtt"
             | crate::adapters::provisioning::OPENWRT_OMCI
+            | crate::adapters::provisioning::RAISECOM_MSG2200C
             | crate::adapters::provisioning::HWTC_SMARTLINK => Backend::Command,
             _ => Backend::Acs, // ACS identifiers are validated by the configuration compiler.
         }
