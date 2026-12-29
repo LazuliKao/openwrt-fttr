@@ -2,7 +2,10 @@
 use crate::cwmp::{contract::Contract, registry};
 use fttr_api::AdapterCapability;
 
-pub use fttr_core::adapters::{HWTC_SMARTLINK, OPENWRT_OMCI};
+pub use fttr_core::adapters::{
+    is_openwrt_omci, is_raisecom_msg2200c, HWTC_SMARTLINK, OPENWRT_OMCI, RAISECOM_MSG2200C,
+    RAISECOM_MSG2200C_NAME,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -27,6 +30,11 @@ pub fn available() -> Vec<Adapter> {
     }];
     entries.push(Adapter {
         id: OPENWRT_OMCI,
+        transport: Transport::Omci,
+        contract: None,
+    });
+    entries.push(Adapter {
+        id: RAISECOM_MSG2200C,
         transport: Transport::Omci,
         contract: None,
     });
@@ -59,12 +67,16 @@ pub fn capabilities() -> Vec<AdapterCapability> {
         .into_iter()
         .map(|entry| AdapterCapability {
             id: entry.id,
-            name: match entry.transport {
-                Transport::Disabled => "No business provisioning",
-                Transport::Mqtt => "HL202 MQTT direct",
-                Transport::Omci => "OpenWrt private OMCI",
-                Transport::SmartLink => "HWTC sub-gateway SmartLink (WLAN)",
-                Transport::Acs => fttr_core::cwmp_ids::display_name(entry.id),
+            name: if entry.id == RAISECOM_MSG2200C {
+                RAISECOM_MSG2200C_NAME
+            } else {
+                match entry.transport {
+                    Transport::Disabled => "No business provisioning",
+                    Transport::Mqtt => "HL202 MQTT direct",
+                    Transport::Omci => "OpenWrt private OMCI",
+                    Transport::SmartLink => "HWTC sub-gateway SmartLink (WLAN)",
+                    Transport::Acs => fttr_core::cwmp_ids::display_name(entry.id),
+                }
             },
         })
         .collect()
