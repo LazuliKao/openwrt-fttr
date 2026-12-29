@@ -6,6 +6,7 @@ on:
     paths: ['fttr/src/**', 'fttr/files/**', 'fttr/Makefile', 'fiberhome-fsl/**', '.github/workflows/fttr-api.yml']
   workflow_dispatch:
     inputs:
+      # Keep the fallback pin aligned with the backend API/schema revision.
       frontend_ref:
         description: LuCI frontend revision
         default: '69ebd3ac803132ff6faffe00f13bb59dbee0a4b7'
