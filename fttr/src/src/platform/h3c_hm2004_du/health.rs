@@ -391,7 +391,8 @@ fn run(
                     let cancel = cancellation
                         .clone()
                         .unwrap_or_else(|| std::sync::Arc::new(AtomicBool::new(false)));
-                    let result = crate::controller::omci_mailbox::execute(platform, &request, cancel);
+                    let result =
+                        crate::controller::omci_mailbox::execute(platform, &request, cancel);
                     let responsive = result.is_ok();
                     let _ = request.reply.send(result);
                     // A successful mailbox exchange is fresh OMCI liveness evidence
