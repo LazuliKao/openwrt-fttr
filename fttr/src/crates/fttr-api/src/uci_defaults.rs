@@ -161,7 +161,7 @@ defaults! {
         OMCI_ADAPTER: &str = "auto",
         BOOTSTRAP_ADAPTER: &str = "none",
         PROVISIONING_ADAPTER: &str = "none",
-        OPENWRT_OMCI_MANAGED: bool = false,
+        OPENWRT_OMCI_MANAGED: bool = true,
         CONNECTION_REQUEST: bool = true,
         CONNECTION_REQUEST_PORT: u16 = super::acs::PORT,
         CONNECTION_REQUEST_PATH: Option<&str> = None,
