@@ -835,6 +835,12 @@ impl Controller {
         if !crate::omci_auth::allowed(&device.optical_sn) {
             return false;
         }
+        if device.uses_openwrt_omci() {
+            return self
+                .mqtt
+                .get(&device.id)
+                .is_some_and(|s| s["optical_online"] == true);
+        }
         match device.backend() {
             "command" => {
                 if device.uses_hwtc_smartlink() {
@@ -1293,6 +1299,22 @@ mod tests {
         assert_eq!(view["devices"][0]["mqtt"]["state"], "online");
         assert_eq!(view["pending_devices"], json!([]));
         assert_ne!(view["devices"][0]["acs_bootstrap"]["state"], "not_required");
+    }
+
+    #[test]
+    fn openwrt_omci_management_freshness_tracks_optical_online_not_mqtt_state() {
+        let mut c = Controller::default();
+        let mut d = operation(OperationPhase::Completed, false).device;
+        d.provisioning_adapter = crate::adapters::provisioning::OPENWRT_OMCI.into();
+        crate::omci_auth::test_authorize(&d.optical_sn);
+        assert!(!c.business_ready(&d));
+        c.mqtt.insert(
+            d.id.clone(),
+            json!({"state":"waiting_transport","optical_online":false}),
+        );
+        assert!(!c.business_ready(&d));
+        c.mqtt.get_mut(&d.id).unwrap()["optical_online"] = json!(true);
+        assert!(c.business_ready(&d));
     }
 
     #[test]
