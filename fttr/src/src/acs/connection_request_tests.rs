@@ -33,7 +33,7 @@ fn accept_with_timeout(listener: &TcpListener) -> TcpStream {
 
 fn read_headers(stream: &TcpStream) -> String {
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     let mut reader = BufReader::new(stream);
     let mut headers = String::new();
