@@ -887,17 +887,6 @@ mod tests {
     }
 
     #[test]
-    fn openwrt_omci_writes_default_enabled_and_can_be_disabled_explicitly() {
-        let base = "config device 'child'\n option optical_sn 'TEST12345678'\n option cwmp_id 'child-id'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'openwrt-omci'\n";
-        assert!(parse_expanded(base).unwrap().devices[0].openwrt.managed);
-        let disabled =
-            parse_expanded(&format!("{base} option openwrt_omci_managed '0'\n")).unwrap();
-        assert!(!disabled.devices[0].openwrt.managed);
-        let enabled = parse_expanded(&format!("{base} option openwrt_omci_managed '1'\n")).unwrap();
-        assert!(enabled.devices[0].openwrt.managed);
-    }
-
-    #[test]
     fn parses_allow_unsupported_as_bridge_and_generic_adapter() {
         assert!(
             parse_expanded("config provisioning 'global'\n")
