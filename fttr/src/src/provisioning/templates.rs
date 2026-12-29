@@ -776,7 +776,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             )],
         );
         emit(&mut expanded, "device", device, &dev);
-        if d.get("provisioning_adapter") == crate::adapters::provisioning::OPENWRT_OMCI {
+        if crate::adapters::provisioning::is_openwrt_omci(d.get("provisioning_adapter")) {
             if !d.get("group").is_empty() {
                 let group = get(&all, d.get("group"), "group")?;
                 openwrt.insert(
