@@ -59,8 +59,8 @@ impl HostRange {
 
     pub(super) fn position(&self, ip: Ipv4Addr) -> Option<u64> {
         let value = u64::from(u32::from(ip));
-        let first = u64::from(self.first);
-        (value >= first && value - first < self.count).then_some(value - first)
+        let offset = value.checked_sub(u64::from(self.first))?;
+        (offset < self.count).then_some(offset)
     }
 }
 

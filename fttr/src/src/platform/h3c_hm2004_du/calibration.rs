@@ -316,7 +316,13 @@ fn compensate(
     status.raw_temperature = None;
     status.table_index = None;
     status.target_code = None;
+    let last_write_unix = status
+        .channels
+        .as_ref()
+        .and_then(|channels| channels.first())
+        .and_then(|channel| channel.last_write_unix);
     let mut channel = mod_channel(snapshot.version.temperature_compensation_enabled);
+    channel.last_write_unix = last_write_unix;
     let result = compensate_channel(snapshot, status, io, timestamp, &mut channel);
     status.channels = Some(vec![channel]);
     result
