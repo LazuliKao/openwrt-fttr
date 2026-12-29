@@ -387,7 +387,8 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             ..Default::default()
         };
         let managed = boolean(s.get("openwrt_omci_managed"), device::OPENWRT_OMCI_MANAGED)
-            .map_err(|error| format!("{id}: openwrt_omci_managed: {error}"))?;
+            .map_err(|error| format!("{id}: openwrt_omci_managed: {error}"))?
+            || crate::adapters::provisioning::is_raisecom_msg2200c(provisioning_adapter);
         cfg.devices.push(Device {
             id: id.clone(),
             optical_sn: s.get("optical_sn").to_ascii_uppercase(),
