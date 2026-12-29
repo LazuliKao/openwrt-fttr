@@ -317,6 +317,9 @@ fn compensate(
     status.table_index = None;
     status.target_code = None;
     let mut channel = mod_channel(snapshot.version.temperature_compensation_enabled);
+    // This platform has only one compensation channel. Keep its last successful
+    // write while refreshing the measurements for the current check.
+    channel.last_write_unix = status.last_write_unix;
     let result = compensate_channel(snapshot, status, io, timestamp, &mut channel);
     status.channels = Some(vec![channel]);
     result
@@ -630,6 +633,11 @@ mod tests {
         task.poll_runtime(&mut runtime, now + Duration::from_secs(61), true, &mut hw)
             .unwrap();
         assert!(hw.reads > reads + 4);
+        assert_eq!(runtime.compensation.last_write_unix, None);
+        assert_eq!(
+            runtime.compensation.channels.as_ref().unwrap()[0].last_write_unix,
+            None
+        );
         let reads = hw.reads;
         runtime.transition(None, |_| Ok(())).unwrap();
         task.poll_runtime(&mut runtime, now + Duration::from_secs(121), true, &mut hw)

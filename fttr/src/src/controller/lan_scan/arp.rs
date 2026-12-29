@@ -59,8 +59,8 @@ impl HostRange {
 
     pub(super) fn position(&self, ip: Ipv4Addr) -> Option<u64> {
         let value = u64::from(u32::from(ip));
-        let first = u64::from(self.first);
-        (value >= first && value - first < self.count).then_some(value - first)
+        let index = value.checked_sub(u64::from(self.first))?;
+        (index < self.count).then_some(index)
     }
 }
 
@@ -95,6 +95,8 @@ mod tests {
         assert_eq!(range.nth(253), Some("192.168.22.254".parse().unwrap()));
         assert_eq!(range.nth(254), None);
         assert_eq!(range.position("192.168.22.0".parse().unwrap()), None);
+        assert_eq!(range.position("192.168.22.1".parse().unwrap()), Some(0));
+        assert_eq!(range.position("192.168.22.254".parse().unwrap()), Some(253));
         assert_eq!(range.position("192.168.22.255".parse().unwrap()), None);
         assert_eq!(
             HostRange::new("10.0.0.1".parse().unwrap(), 16)
