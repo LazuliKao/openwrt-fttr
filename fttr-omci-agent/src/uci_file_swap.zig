@@ -45,6 +45,20 @@ fn stat(fd: c_int) !linux.Statx {
     return info;
 }
 
+fn hasVisibleXattrs(fd: c_int) !bool {
+    // overlayfs reports the size of hidden "trusted.overlay.*" attributes for
+    // flistxattr(fd, NULL, 0), but hides them when a real buffer is supplied.
+    // Enumerate into a bounded buffer so copied-up config files are accepted.
+    var buf: [256]u8 = undefined;
+    const len = flistxattr(fd, &buf, buf.len);
+    if (len < 0) {
+        // ERANGE (34): more attributes than our fixed buffer; do not touch them.
+        if (__errno_location().* == 34) return true;
+        return error.UnsupportedFile;
+    }
+    return len != 0;
+}
+
 fn readAt(dir: c_int, name: [:0]const u8, out: []u8) !Snapshot {
     const fd = openat(dir, name.ptr, nofollow | cloexec | nonblock);
     if (fd < 0) return if (__errno_location().* == 2) error.NotFound else error.Io;
@@ -52,7 +66,7 @@ fn readAt(dir: c_int, name: [:0]const u8, out: []u8) !Snapshot {
     const info = try stat(fd);
     if (info.mode & 0o170000 != 0o100000 or info.nlink != 1) return error.UnsupportedFile;
     // Do not discard ACLs, capabilities, or other extended attributes.
-    if (flistxattr(fd, null, 0) != 0) return error.UnsupportedFile;
+    if (try hasVisibleXattrs(fd)) return error.UnsupportedFile;
     if (info.size > max_config or info.size > out.len) return error.TooLarge;
     const len: usize = @intCast(info.size);
     var pos: usize = 0;
@@ -100,7 +114,7 @@ pub fn replace(confdir: [:0]const u8, name: [:0]const u8, expected: [32]u8, meta
         pos += @intCast(n);
     }
     if (fchown(fd, metadata.uid, metadata.gid) != 0 or fchmod(fd, metadata.mode) != 0 or fsync(fd) != 0) return error.Io;
-    if (flistxattr(fd, null, 0) != 0) return error.UnsupportedFile;
+    if (try hasVisibleXattrs(fd)) return error.UnsupportedFile;
     const written = try stat(fd);
     if (written.mode & 0o7777 != metadata.mode or written.uid != metadata.uid or written.gid != metadata.gid or written.size != replacement.len) return error.Io;
     if (guard) |g| try g.check(g.context);
