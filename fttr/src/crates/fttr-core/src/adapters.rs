@@ -65,8 +65,16 @@ pub fn bootstrap() -> Vec<AdapterCapability> {
 }
 
 pub const OPENWRT_OMCI: &str = "openwrt-omci";
+pub const RAISECOM_MSG2200C: &str = "raisecom-msg2200c";
+pub const RAISECOM_MSG2200C_NAME: &str = "Raisecom MSG2200C-UP-4E4V (OpenWrt OMCI)";
 pub const HL202_MQTT: &str = "hl202-mqtt";
 pub const HWTC_SMARTLINK: &str = "hwtc-smartlink";
+pub fn is_openwrt_omci(id: &str) -> bool {
+    id == OPENWRT_OMCI || id == RAISECOM_MSG2200C
+}
+pub fn is_raisecom_msg2200c(id: &str) -> bool {
+    id == RAISECOM_MSG2200C
+}
 pub fn is_hwtc_smartlink(id: &str) -> bool {
     id == HWTC_SMARTLINK
 }
@@ -80,6 +88,10 @@ pub fn provisioning() -> Vec<AdapterCapability> {
         AdapterCapability {
             id: OPENWRT_OMCI,
             name: "OpenWrt private OMCI",
+        },
+        AdapterCapability {
+            id: RAISECOM_MSG2200C,
+            name: RAISECOM_MSG2200C_NAME,
         },
     ];
     if cfg!(all(feature = "device-hl202", feature = "mqtt")) {
