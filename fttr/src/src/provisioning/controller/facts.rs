@@ -92,7 +92,9 @@ impl Facts {
         facts.failed |= snapshot["operation_error"]
             .as_str()
             .is_some_and(|s| !s.is_empty());
-        if snapshot["provisioning_adapter"] == crate::adapters::provisioning::OPENWRT_OMCI
+        if snapshot["provisioning_adapter"]
+            .as_str()
+            .is_some_and(crate::adapters::provisioning::is_openwrt_omci)
             && snapshot["items"].as_array().is_some_and(|a| a.is_empty())
             && snapshot["readback_verified"] == true
             && phase == Some(OperationPhase::Completed)
