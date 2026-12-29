@@ -835,6 +835,12 @@ impl Controller {
         if !crate::omci_auth::allowed(&device.optical_sn) {
             return false;
         }
+        if device.uses_openwrt_omci() {
+            return self
+                .mqtt
+                .get(&device.id)
+                .is_some_and(|s| s["optical_online"] == true);
+        }
         match device.backend() {
             "command" => {
                 if device.uses_hwtc_smartlink() {
