@@ -94,7 +94,7 @@ const Existing = struct { id: plan.Id, section: locate.Section, action: ?plan.Ac
 
 fn generatedName(name: []const u8) bool {
     if (name.len != 15 or !std.mem.startsWith(u8, name, "fttr_") or name[6] != '_') return false;
-    for (name[7..]) |c| if (!(c >= 'a' and c <= 'z' or c >= '2' and c <= '7')) return false;
+    for (name[7..]) |c| if (!((c >= 'a' and c <= 'z') or (c >= '2' and c <= '7'))) return false;
     return true;
 }
 
