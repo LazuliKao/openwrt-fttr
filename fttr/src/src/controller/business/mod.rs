@@ -48,6 +48,13 @@ pub enum ReconcilePolicy {
     /// Never DELETE an existing differing entity; a CREATE collision requires
     /// fresh matching readback before reuse.
     PreserveExisting,
+    /// The instance belongs to a platform-owned GEM slot (`0x100 + ONU-ID`),
+    /// so a differing entity is stale state from an earlier registration rather
+    /// than ONU factory configuration. Attempt DELETE (best effort: some flashed
+    /// ONU OMCI agents do not confirm absence via GET) and rebuild the standard
+    /// bridge chain, requiring matching readback. Only the generic bridge uses
+    /// this for its own slot; all other entities keep `PreserveExisting`.
+    ReplaceOwned,
 }
 
 /// Explicit verification classification for G.988 OMCI entity creation/reconciliation.
@@ -215,7 +222,7 @@ pub fn create_or_reconcile(
     read_indices: &[u8],
     policy: ReconcilePolicy,
 ) -> io::Result<WriteOutcome> {
-    let ReconcilePolicy::PreserveExisting = policy;
+    let replace_owned = matches!(policy, ReconcilePolicy::ReplaceOwned);
     let (def, expected) = validate_create_with_def(class, attributes, read_indices)?;
     match session.read_attributes(class, instance, read_indices) {
         Ok(response) => {
@@ -223,7 +230,16 @@ pub fn create_or_reconcile(
                 println!("EXISTING_READBACK_OK class={class} instance={instance:04x}");
                 return Ok(WriteOutcome::ExistingVerified);
             }
-            return Err(preserve_existing_error(class, instance));
+            if !replace_owned {
+                return Err(preserve_existing_error(class, instance));
+            }
+            // The platform assigned this GEM instance, so differing content is a
+            // stale registration, not ONU factory state. Some flashed ONU OMCI
+            // agents do not report the entity absent on GET after DELETE, so the
+            // delete is best effort: correctness is enforced by the subsequent
+            // CREATE and full readback verification, not by a GET-absent proof.
+            let _ = session.delete(class, instance);
+            println!("OWNED_ENTITY_REPLACED class={class} instance={instance:04x}");
         }
         Err(error) if is_unknown_instance(&error) => {}
         Err(error) if is_unknown_entity(&error) => {
@@ -257,6 +273,12 @@ pub fn create_or_reconcile(
 
     match session.create_attributes(class, instance, attributes) {
         Ok(()) => {}
+        Err(error) if is_instance_exists(&error) && replace_owned => {
+            // The ONU kept the old instance despite DELETE: retry once, then let
+            // readback decide whether the replacement actually took effect.
+            let _ = session.delete(class, instance);
+            session.create_attributes(class, instance, attributes)?;
+        }
         Err(error) if is_instance_exists(&error) => {
             return match session.verify_attributes(class, instance, &expected) {
                 Ok(()) => Ok(WriteOutcome::ExistingVerified),
@@ -972,5 +994,79 @@ mod tests {
         assert!(!super::matches(&[1], &[1, 2]));
         assert!(!super::matches(&[1, 3], &[1, 2]));
         assert!(super::matches(&[1, 2, 0], &[1, 2]));
+    }
+
+    #[test]
+    fn replace_owned_replaces_stale_me_266_on_platform_gem_slot() {
+        // A platform-owned GEM slot carries a stale ME 266 from an earlier
+        // registration (attr 2/3 differ from the template). PreserveExisting
+        // would retry forever; ReplaceOwned must DELETE, rebuild and verify.
+        let instance = 0x0103u16;
+        let attributes = gem_iw(instance, 1, 1);
+        let stale = get_reply(0xe000, &[0x01, 0x03, 0x02, 0x00, 0x02]);
+        let matching = get_reply(0xe000, &[0x01, 0x03, 0x01, 0x00, 0x01]);
+        let mut session = OmciSession::new(Script::new(vec![
+            (0x49, 266, stale),
+            (0x46, 266, [0; 32]),
+            (0x44, 266, [0; 32]),
+            (0x49, 266, matching),
+        ]));
+        assert_eq!(
+            create_or_reconcile(
+                &mut session,
+                266,
+                instance,
+                &attributes,
+                &[1, 2, 3],
+                ReconcilePolicy::ReplaceOwned,
+            )
+            .unwrap(),
+            WriteOutcome::CreatedVerified
+        );
+
+        // The same stale readback under the default policy stays protected.
+        let mut session = OmciSession::new(Script::new(vec![(0x49, 266, stale)]));
+        assert!(create_or_reconcile(
+            &mut session,
+            266,
+            instance,
+            &attributes,
+            &[1, 2, 3],
+            ReconcilePolicy::PreserveExisting,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn replace_owned_tolerates_unconfirmed_delete_when_readback_matches() {
+        // Flashed ONU OMCI agents may keep the instance across DELETE and answer
+        // CREATE with result=7 (instance exists). A best-effort DELETE plus a
+        // second CREATE must succeed when the final readback matches the template.
+        let instance = 0x0104u16;
+        let attributes = gem_iw(instance, 1, 1);
+        let stale = get_reply(0xe000, &[0x01, 0x04, 0x02, 0x00, 0x02]);
+        let matching = get_reply(0xe000, &[0x01, 0x04, 0x01, 0x00, 0x01]);
+        let mut exists = [0u8; 32];
+        exists[0] = 7;
+        let mut session = OmciSession::new(Script::new(vec![
+            (0x49, 266, stale),
+            (0x46, 266, [0; 32]),
+            (0x44, 266, exists),
+            (0x46, 266, [0; 32]),
+            (0x44, 266, [0; 32]),
+            (0x49, 266, matching),
+        ]));
+        assert_eq!(
+            create_or_reconcile(
+                &mut session,
+                266,
+                instance,
+                &attributes,
+                &[1, 2, 3],
+                ReconcilePolicy::ReplaceOwned,
+            )
+            .unwrap(),
+            WriteOutcome::CreatedVerified
+        );
     }
 }

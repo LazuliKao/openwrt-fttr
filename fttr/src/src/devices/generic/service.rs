@@ -247,7 +247,7 @@ fn configure_profile(
         port,
         &me::bridge_port(bridge_inst, ani_port_num, 5, port),
         &[1, 2, 3, 4],
-        ReconcilePolicy::PreserveExisting,
+        ReconcilePolicy::ReplaceOwned,
     )?
     .require_readback(47, port, 0xf000)?;
 
@@ -258,7 +258,7 @@ fn configure_profile(
         port,
         &me::vlan_filter(),
         &[1, 2],
-        ReconcilePolicy::PreserveExisting,
+        ReconcilePolicy::ReplaceOwned,
     ) {
         if !is_omci_result(&error) && error.kind() != io::ErrorKind::InvalidData {
             return Err(error);
@@ -312,7 +312,7 @@ fn configure_profile(
                         endpoint,
                     ),
                     &[1, 2, 3, 4],
-                    ReconcilePolicy::PreserveExisting,
+                    ReconcilePolicy::ReplaceOwned,
                 )?
                 .require_readback(47, instance, 0xf000)?;
                 used_port_numbers.push(port_num);
@@ -341,7 +341,7 @@ fn configure_profile(
                     bp_inst,
                     &me::evto(if is_veip { 10 } else { 2 }, endpoint),
                     &[1, 7],
-                    ReconcilePolicy::PreserveExisting,
+                    ReconcilePolicy::ReplaceOwned,
                 )?
                 .require_readback(171, bp_inst, 0x8200)?;
                 bp_inst
@@ -774,13 +774,18 @@ fn create_gem_port(
     uploaded: bool,
 ) -> io::Result<()> {
     ensure_gem_ctp(session, instance, plan, uploaded)?;
+    // `instance` is the platform-assigned GEM ID (0x100 + ONU-ID). The ME 266/47/84
+    // chain on this slot is OLT-owned state, not ONU factory configuration:
+    // retire_slot_bridge() only examines *other* slots and BridgeInventory does not
+    // track ME 266, so without an owned replacement policy the generic bridge
+    // retries forever on its own slot (266 first, then ANI-G 47).
     create_or_reconcile(
         session,
         266,
         instance,
         &me::gem_iw(instance, bridge, gal),
         &[1, 2, 3],
-        ReconcilePolicy::PreserveExisting,
+        ReconcilePolicy::ReplaceOwned,
     )?
     .require_readback(266, instance, 0xe000)
 }
