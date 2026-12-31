@@ -81,7 +81,8 @@ Commands:\n  \
         }
         if !cfg!(any(
             feature = "platform-h3c-hm2004-du",
-            feature = "platform-tianyi-tyfza1"
+            feature = "platform-tianyi-tyfza1",
+            feature = "platform-zte-zx279201"
         )) && command == "bosa-diag"
         {
             continue;
@@ -117,7 +118,9 @@ fn hardware() -> &'static dyn PlatformDiagnostics {
     #[cfg(any(
         feature = "platform-h3c-hm2004-du",
         feature = "platform-fiberhome-an4475-g2",
-        feature = "platform-tianyi-tyfza1"
+        feature = "platform-tianyi-tyfza1",
+        feature = "platform-zte-zx279201",
+        feature = "platform-zte-zx279201-zwrt"
     ))]
     use fttr_core::platform::adapter::PlatformId;
     use fttr_core::platform::SelectionError;
@@ -134,6 +137,15 @@ fn hardware() -> &'static dyn PlatformDiagnostics {
         PlatformId::TianyiTyfza1 => {
             Ok(&fttr_core::tianyi_offline::TianyiOffline as &dyn PlatformDiagnostics)
         }
+        #[cfg(feature = "platform-zte-zx279201")]
+        PlatformId::ZteZx279201 => {
+            Ok(&fttr_core::zte_offline::ZteOffline as &dyn PlatformDiagnostics)
+        }
+        #[cfg(all(
+            feature = "platform-zte-zx279201-zwrt",
+            not(feature = "platform-zte-zx279201")
+        ))]
+        PlatformId::ZteZx279201 => Ok(&UnsupportedRegisterDiagnostics as &dyn PlatformDiagnostics),
         #[allow(unreachable_patterns)]
         _ => Err(SelectionError::BackendNotImplemented(id)),
     });
@@ -142,6 +154,18 @@ fn hardware() -> &'static dyn PlatformDiagnostics {
         exit(1)
     })
 }
+
+#[cfg(all(
+    feature = "platform-zte-zx279201-zwrt",
+    not(feature = "platform-zte-zx279201")
+))]
+struct UnsupportedRegisterDiagnostics;
+
+#[cfg(all(
+    feature = "platform-zte-zx279201-zwrt",
+    not(feature = "platform-zte-zx279201")
+))]
+impl PlatformDiagnostics for UnsupportedRegisterDiagnostics {}
 
 fn offload_reading(value: impl std::fmt::Display, valid: bool) -> String {
     if valid {

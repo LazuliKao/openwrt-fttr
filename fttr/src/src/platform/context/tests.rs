@@ -466,10 +466,14 @@ fn resolver_matches_compiled_runtime_platforms() {
         PlatformId::H3cHm2004Du,
         PlatformId::FiberhomeAn4475G2,
         PlatformId::TianyiTyfza1,
+        PlatformId::ZteZx279201,
     ] {
-        assert_eq!(
-            PlatformContext::resolve(id).is_ok(),
-            crate::platform::runtime::is_compiled(id)
-        );
+        let expected = crate::platform::runtime::is_compiled(id)
+            && !(id == PlatformId::ZteZx279201
+                && cfg!(all(
+                    feature = "platform-zte-zx279201",
+                    feature = "platform-zte-zx279201-zwrt"
+                )));
+        assert_eq!(PlatformContext::resolve(id).is_ok(), expected);
     }
 }

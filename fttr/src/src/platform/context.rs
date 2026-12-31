@@ -57,7 +57,18 @@ impl PlatformContext {
         })
     }
     pub fn detect() -> Result<Self, SelectionError> {
-        Self::resolve(super::runtime::detect()?)
+        let id = super::runtime::detect()?;
+        #[cfg(all(
+            feature = "platform-zte-zx279201-zwrt",
+            not(feature = "platform-zte-zx279201")
+        ))]
+        if id == PlatformId::ZteZx279201 {
+            use fttr_core::platform::zx279201::Board;
+            let board = Board::detect().map_err(|_| SelectionError::IdentificationPending(id))?;
+            super::zte_zx279201::driver::zwrt::profile::admit(board)
+                .map_err(|_| SelectionError::BackendNotImplemented(id))?;
+        }
+        Self::resolve(id)
     }
     pub fn id(self) -> PlatformId {
         self.backend.descriptor().id
@@ -111,7 +122,7 @@ impl PlatformContext {
         Ok(self)
     }
 
-    fn epoch_for(self, id: u8) -> io::Result<Option<u64>> {
+    pub(crate) fn epoch_for(self, id: u8) -> io::Result<Option<u64>> {
         match self.registration {
             Some((owner, epoch)) if owner == id => Ok(Some(epoch)),
             Some(_) => Err(io::Error::new(

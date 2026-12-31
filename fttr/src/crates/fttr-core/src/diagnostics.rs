@@ -139,7 +139,9 @@ pub fn detect_register_diagnostics(
     #[cfg(any(
         feature = "platform-fiberhome-an4475-g2",
         feature = "platform-h3c-hm2004-du",
-        feature = "platform-tianyi-tyfza1"
+        feature = "platform-tianyi-tyfza1",
+        feature = "platform-zte-zx279201",
+        feature = "platform-zte-zx279201-zwrt"
     ))]
     use crate::platform::adapter::PlatformId;
     let id = crate::platform::detect_diagnostics()?;
@@ -150,12 +152,40 @@ pub fn detect_register_diagnostics(
         PlatformId::H3cHm2004Du => Ok(&UnsupportedRegisterDiagnostics),
         #[cfg(feature = "platform-tianyi-tyfza1")]
         PlatformId::TianyiTyfza1 => Ok(&UnsupportedRegisterDiagnostics),
+        #[cfg(any(
+            feature = "platform-zte-zx279201",
+            feature = "platform-zte-zx279201-zwrt"
+        ))]
+        PlatformId::ZteZx279201 => {
+            #[cfg(all(
+                feature = "platform-zte-zx279201",
+                not(feature = "platform-zte-zx279201-zwrt")
+            ))]
+            {
+                return Ok(&crate::zte_offline::ZteOffline);
+            }
+            #[cfg(not(all(
+                feature = "platform-zte-zx279201",
+                not(feature = "platform-zte-zx279201-zwrt")
+            )))]
+            {
+                return Ok(&UnsupportedRegisterDiagnostics);
+            }
+        }
         #[allow(unreachable_patterns)]
         _ => Err(crate::platform::SelectionError::BackendNotImplemented(id)),
     }
 }
 
-#[cfg(any(feature = "platform-h3c-hm2004-du", feature = "platform-tianyi-tyfza1"))]
+#[cfg(any(
+    feature = "platform-h3c-hm2004-du",
+    feature = "platform-tianyi-tyfza1",
+    feature = "platform-zte-zx279201-zwrt"
+))]
 struct UnsupportedRegisterDiagnostics;
-#[cfg(any(feature = "platform-h3c-hm2004-du", feature = "platform-tianyi-tyfza1"))]
+#[cfg(any(
+    feature = "platform-h3c-hm2004-du",
+    feature = "platform-tianyi-tyfza1",
+    feature = "platform-zte-zx279201-zwrt"
+))]
 impl PlatformDiagnostics for UnsupportedRegisterDiagnostics {}

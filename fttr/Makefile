@@ -2,12 +2,12 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=openwrt-fttr
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 PKG_LICENSE:=Apache-2.0
 PKG_URL:=https://github.com/LazuliKao/openwrt-fttr/tree/main/fttr
 
 PKG_BUILD_PARALLEL:=1
-PKG_CONFIG_DEPENDS:=CONFIG_FTTR_PLATFORM_H3C_HM2004_DU CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2 CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1 CONFIG_FTTR_DEVICE_HL202 CONFIG_FTTR_DEVICE_HWTC CONFIG_FTTR_DEVICE_STAR CONFIG_FTTR_DEVICE_ZTE CONFIG_FTTR_DEVICE_SCTY CONFIG_FTTR_DEVICE_FIBERHOME CONFIG_FTTR_DEVICE_REALTEK CONFIG_FTTR_DEVICE_UMZQ CONFIG_FTTR_DEVICE_CMIOT CONFIG_FTTR_ACS CONFIG_FTTR_ACS_BRIDGE CONFIG_FTTR_MQTT CONFIG_FTTR_MQTT_BRIDGE CONFIG_FTTR_SMARTLINK CONFIG_FTTR_NPU CONFIG_FTTR_MIMALLOC
+PKG_CONFIG_DEPENDS:=CONFIG_FTTR_PLATFORM_H3C_HM2004_DU CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2 CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1 CONFIG_FTTR_PLATFORM_ZTE_ZX279201 CONFIG_FTTR_PLATFORM_ZTE_ZX279201_ZWRT CONFIG_FTTR_DEVICE_HL202 CONFIG_FTTR_DEVICE_HWTC CONFIG_FTTR_DEVICE_STAR CONFIG_FTTR_DEVICE_ZTE CONFIG_FTTR_DEVICE_SCTY CONFIG_FTTR_DEVICE_FIBERHOME CONFIG_FTTR_DEVICE_REALTEK CONFIG_FTTR_DEVICE_UMZQ CONFIG_FTTR_DEVICE_CMIOT CONFIG_FTTR_ACS CONFIG_FTTR_ACS_BRIDGE CONFIG_FTTR_MQTT CONFIG_FTTR_MQTT_BRIDGE CONFIG_FTTR_SMARTLINK CONFIG_FTTR_NPU CONFIG_FTTR_MIMALLOC
 
 PKG_CONFIG_DEPENDS+=CONFIG_FTTR_DEVICE_BCM68252
 include $(INCLUDE_DIR)/package.mk
@@ -28,7 +28,7 @@ define Package/openwrt-fttr
   CATEGORY:=Network
   SUBMENU:=PON
   TITLE:=OpenWrt FTTR controller and device management tools
-  DEPENDS:=$(RUST_PKG_DEPENDS) +libuci +uci +ubus +firewall4 +dnsmasq
+  DEPENDS:=$(RUST_PKG_DEPENDS) +libuci +uci +ubus +firewall4 +dnsmasq $(if $(CONFIG_FTTR_PLATFORM_ZTE_ZX279201),+kmod-zte-zx279201-uapi) $(if $(CONFIG_FTTR_PLATFORM_ZTE_ZX279201_ZWRT),+kmod-zte-zx279201)
 endef
 
 define Package/openwrt-fttr/description
@@ -50,6 +50,12 @@ define Package/openwrt-fttr/config
     default FTTR_PLATFORM_TIANYI_TYFZA1 \
       if TARGET_rtl9617c
 
+    default FTTR_PLATFORM_ZTE_ZX279201 \
+      if TARGET_DEVICE_zx279133_DEVICE_zte_g7615av5 || TARGET_DEVICE_zx279133_DEVICE_zte_g7615v2 || TARGET_DEVICE_zx279133_DEVICE_zte_g7715v5
+
+    default FTTR_PLATFORM_ZTE_ZX279201_ZWRT \
+      if (TARGET_zte_zx279133_DEVICE_zte_g7615av5 || TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615av5) && !TARGET_zx279133
+
   config FTTR_PLATFORM_H3C_HM2004_DU
     bool "H3C HM2004-DU platform backend"
     depends on TARGET_airoha_an7581
@@ -68,6 +74,22 @@ define Package/openwrt-fttr/config
     select PACKAGE_kmod-tyfza1-cane-fpga
     select PACKAGE_ip-full
     select PACKAGE_squashfs-tools-unsquashfs
+
+  config FTTR_PLATFORM_ZTE_ZX279201
+    bool "ZTE ZX279201 mini-OLT platform backend"
+    depends on TARGET_zx279133
+    select PACKAGE_kmod-zte-zx279201-uapi
+    select PACKAGE_ip-full
+
+  config FTTR_PLATFORM_ZTE_ZX279201_ZWRT
+    bool "ZTE ZX279201 ZWRT native peripheral userspace backend"
+    depends on TARGET_zte_zx279133
+    select PACKAGE_ip-full
+    help
+      Select the ZWRT `/dev/peripheral` userspace backend with laser lease,
+      mini-olt baseline OMCI transport and aggregate fttr0 datapath control.
+      Compile-time dual-backend builds still fail closed at runtime selection.
+      Do not select together with the own mini-OLT backend.
 
   endchoice
   config FTTR_DEVICE_HL202
@@ -159,7 +181,7 @@ define Package/openwrt-fttr/config
       Disable to build without the NPU control service; software bridging remains available.
 endef
 
-RUST_PKG_FEATURES:=$(if $(CONFIG_FTTR_PLATFORM_H3C_HM2004_DU),platform-h3c-hm2004-du) $(if $(CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2),platform-fiberhome-an4475-g2) $(if $(CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1),platform-tianyi-tyfza1) $(if $(CONFIG_FTTR_DEVICE_HL202),device-hl202) $(if $(CONFIG_FTTR_DEVICE_HWTC),device-hwtc) $(if $(CONFIG_FTTR_DEVICE_STAR),device-star) $(if $(CONFIG_FTTR_DEVICE_ZTE),device-zte) $(if $(CONFIG_FTTR_DEVICE_SCTY),device-scty) $(if $(CONFIG_FTTR_DEVICE_FIBERHOME),device-fiberhome) $(if $(CONFIG_FTTR_DEVICE_REALTEK),device-realtek) $(if $(CONFIG_FTTR_DEVICE_UMZQ),device-umzq) $(if $(CONFIG_FTTR_DEVICE_CMIOT),device-cmiot) $(if $(CONFIG_FTTR_ACS),acs) $(if $(and $(CONFIG_FTTR_ACS),$(CONFIG_FTTR_ACS_BRIDGE)),acs-bridge) $(if $(CONFIG_FTTR_MQTT),mqtt) $(if $(and $(CONFIG_FTTR_MQTT),$(CONFIG_FTTR_MQTT_BRIDGE)),mqtt-bridge) $(if $(and $(CONFIG_FTTR_NPU),$(or $(CONFIG_FTTR_PLATFORM_H3C_HM2004_DU),$(CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2))),npu)
+RUST_PKG_FEATURES:=$(if $(CONFIG_FTTR_PLATFORM_H3C_HM2004_DU),platform-h3c-hm2004-du) $(if $(CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2),platform-fiberhome-an4475-g2) $(if $(CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1),platform-tianyi-tyfza1) $(if $(CONFIG_FTTR_PLATFORM_ZTE_ZX279201),platform-zte-zx279201) $(if $(CONFIG_FTTR_PLATFORM_ZTE_ZX279201_ZWRT),platform-zte-zx279201-zwrt) $(if $(CONFIG_FTTR_DEVICE_HL202),device-hl202) $(if $(CONFIG_FTTR_DEVICE_HWTC),device-hwtc) $(if $(CONFIG_FTTR_DEVICE_STAR),device-star) $(if $(CONFIG_FTTR_DEVICE_ZTE),device-zte) $(if $(CONFIG_FTTR_DEVICE_SCTY),device-scty) $(if $(CONFIG_FTTR_DEVICE_FIBERHOME),device-fiberhome) $(if $(CONFIG_FTTR_DEVICE_REALTEK),device-realtek) $(if $(CONFIG_FTTR_DEVICE_UMZQ),device-umzq) $(if $(CONFIG_FTTR_DEVICE_CMIOT),device-cmiot) $(if $(CONFIG_FTTR_ACS),acs) $(if $(and $(CONFIG_FTTR_ACS),$(CONFIG_FTTR_ACS_BRIDGE)),acs-bridge) $(if $(CONFIG_FTTR_MQTT),mqtt) $(if $(and $(CONFIG_FTTR_MQTT),$(CONFIG_FTTR_MQTT_BRIDGE)),mqtt-bridge) $(if $(and $(CONFIG_FTTR_NPU),$(or $(CONFIG_FTTR_PLATFORM_H3C_HM2004_DU),$(CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2))),npu)
 RUST_PKG_FEATURES+=$(if $(and $(CONFIG_FTTR_DEVICE_HWTC),$(CONFIG_FTTR_SMARTLINK)),smartlink)
 RUST_PKG_FEATURES+=$(if $(CONFIG_FTTR_DEVICE_BCM68252),device-bcm68252)
 # Build the daemon and standalone CLI separately to avoid Cargo feature unification.

@@ -61,7 +61,9 @@ pub(crate) fn clear_restart_marker() {
 #[cfg_attr(
     not(any(
         feature = "platform-fiberhome-an4475-g2",
-        feature = "platform-tianyi-tyfza1"
+        feature = "platform-tianyi-tyfza1",
+        feature = "platform-zte-zx279201",
+        feature = "platform-zte-zx279201-zwrt"
     )),
     allow(dead_code)
 )]

@@ -92,7 +92,7 @@ mod tests {
     fn info_report_contains_only_platform_metadata_and_readiness() {
         let report: serde_json::Value = serde_json::from_str(&report_json()).unwrap();
         assert_eq!(report["schema_version"], 1);
-        assert_eq!(report["platforms"].as_array().unwrap().len(), 3);
+        assert_eq!(report["platforms"].as_array().unwrap().len(), 4);
         assert!(report["runtime_ready"].is_boolean());
         assert!(report.get("serial_number").is_none());
     }

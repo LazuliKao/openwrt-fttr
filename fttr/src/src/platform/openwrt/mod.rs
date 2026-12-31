@@ -17,14 +17,18 @@ pub mod onu_lock;
 pub mod packet;
 #[cfg(any(
     feature = "platform-fiberhome-an4475-g2",
-    feature = "platform-tianyi-tyfza1"
+    feature = "platform-tianyi-tyfza1",
+    feature = "platform-zte-zx279201",
+    feature = "platform-zte-zx279201-zwrt"
 ))]
 pub(crate) mod port_gate;
 pub(crate) mod ppe_config;
 pub mod service;
 #[cfg(any(
     feature = "platform-h3c-hm2004-du",
-    feature = "platform-fiberhome-an4475-g2"
+    feature = "platform-fiberhome-an4475-g2",
+    feature = "platform-zte-zx279201",
+    feature = "platform-zte-zx279201-zwrt"
 ))]
 pub(crate) mod vport;
 pub(crate) mod wake;

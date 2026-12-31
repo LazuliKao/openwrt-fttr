@@ -4,16 +4,18 @@
 use std::{error::Error, fmt, fs, str};
 
 pub mod adapter;
+pub mod zx279201;
 use adapter::{IdentificationStatus, PlatformDescriptor, PlatformId, PlatformImplementation};
 
 const DEVICE_TREE_COMPATIBLE: &str = "/proc/device-tree/compatible";
 const BOARD_NAME: &str = "/tmp/sysinfo/board_name";
 
-pub const fn descriptors() -> [PlatformDescriptor; 3] {
+pub const fn descriptors() -> [PlatformDescriptor; 4] {
     [
         PlatformId::H3cHm2004Du.descriptor(),
         PlatformId::FiberhomeAn4475G2.descriptor(),
         PlatformId::TianyiTyfza1.descriptor(),
+        PlatformId::ZteZx279201.descriptor(),
     ]
 }
 
@@ -22,6 +24,9 @@ pub fn is_compiled(id: PlatformId) -> bool {
         PlatformId::H3cHm2004Du => cfg!(feature = "platform-h3c-hm2004-du"),
         PlatformId::FiberhomeAn4475G2 => cfg!(feature = "platform-fiberhome-an4475-g2"),
         PlatformId::TianyiTyfza1 => cfg!(feature = "platform-tianyi-tyfza1"),
+        PlatformId::ZteZx279201 => {
+            cfg!(feature = "platform-zte-zx279201") || cfg!(feature = "platform-zte-zx279201-zwrt")
+        }
     }
 }
 
@@ -68,6 +73,29 @@ pub fn operations(id: PlatformId, npu: bool) -> fttr_api::PlatformOperations {
             onu_pinning: false,
             onu_reboot: true,
         },
+        PlatformId::ZteZx279201 => {
+            let own_uapi = cfg!(feature = "platform-zte-zx279201");
+            let zwrt = cfg!(feature = "platform-zte-zx279201-zwrt");
+            if own_uapi != zwrt {
+                fttr_api::PlatformOperations {
+                    optical_control: true,
+                    transceiver_telemetry: true,
+                    fpga_diagnostics: false,
+                    // ZWRT has read-only optical telemetry but no offline BOSA
+                    // register write session; do not advertise the diagnostic UI.
+                    bosa_diagnostics: own_uapi,
+                    calibration_profile: Some(Profile::Factory),
+                    gspon_symmetric_discovery: None,
+                    npu_offload: false,
+                    omci_mib: true,
+                    downstream_fec: false,
+                    onu_pinning: true,
+                    onu_reboot: true,
+                }
+            } else {
+                fttr_api::PlatformOperations::default()
+            }
+        }
     }
 }
 
@@ -78,6 +106,7 @@ pub enum SelectionError {
     PlatformNotCompiled(PlatformId),
     IdentificationPending(PlatformId),
     BackendNotImplemented(PlatformId),
+    DriverSelectionAmbiguous(PlatformId),
     InvalidResources(PlatformId, String),
 }
 
@@ -108,6 +137,13 @@ impl fmt::Display for SelectionError {
                 write!(
                     f,
                     "platform {} is recognized but has no hardware backend",
+                    id.as_str()
+                )
+            }
+            Self::DriverSelectionAmbiguous(id) => {
+                write!(
+                    f,
+                    "platform {} has multiple compiled driver backends; rebuild with exactly one backend",
                     id.as_str()
                 )
             }
@@ -156,12 +192,8 @@ fn identify_for_purpose(
     descriptors: &[PlatformDescriptor],
     diagnostics: bool,
 ) -> Result<PlatformId, SelectionError> {
-    let board_name =
-        board_name.map(|value| value.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace()));
-    let compatible_values: Vec<&str> = device_tree_compatible
-        .split(|byte| *byte == 0)
-        .filter_map(|value| str::from_utf8(value).ok())
-        .collect();
+    let board_name = board_name.map(trim_board);
+    let compatible_values: Vec<&str> = dt_names(device_tree_compatible).collect();
 
     let matches: Vec<PlatformDescriptor> = descriptors
         .iter()
@@ -184,6 +216,12 @@ fn identify_for_purpose(
         };
     };
 
+    if descriptor.id == PlatformId::ZteZx279201 {
+        zx279201::Board::identify(board_name.into_iter().chain(compatible_values))?;
+        if cfg!(feature = "platform-zte-zx279201") && cfg!(feature = "platform-zte-zx279201-zwrt") {
+            return Err(SelectionError::DriverSelectionAmbiguous(descriptor.id));
+        }
+    }
     if !is_compiled(descriptor.id) {
         return Err(SelectionError::PlatformNotCompiled(descriptor.id));
     }
@@ -207,12 +245,26 @@ pub fn detect_diagnostics() -> Result<PlatformId, SelectionError> {
     detect_for_purpose(true)
 }
 
+fn trim_board(value: &str) -> &str {
+    value.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+}
+
+fn dt_names(compatible: &[u8]) -> impl Iterator<Item = &str> {
+    compatible
+        .split(|byte| *byte == 0)
+        .filter_map(|value| str::from_utf8(value).ok())
+}
+
+fn read_identities() -> (Option<String>, Vec<u8>) {
+    (
+        fs::read_to_string(BOARD_NAME).ok(),
+        fs::read(DEVICE_TREE_COMPATIBLE).unwrap_or_default(),
+    )
+}
+
 fn detect_for_purpose(diagnostics: bool) -> Result<PlatformId, SelectionError> {
-    let board = fs::read(BOARD_NAME).ok();
-    let compatible = fs::read(DEVICE_TREE_COMPATIBLE).unwrap_or_default();
-    let board_name = board
-        .as_deref()
-        .and_then(|bytes| str::from_utf8(bytes).ok());
+    let (board, compatible) = read_identities();
+    let board_name = board.as_deref();
     if diagnostics {
         identify_diagnostics_from_values(board_name, &compatible)
     } else {
@@ -377,5 +429,88 @@ mod tests {
             identify_from_values(None, b"realtek,rtl9617c\0"),
             Err(SelectionError::UnknownPlatform)
         );
+    }
+
+    #[test]
+    fn exact_zx279201_board_identity_selects_runtime() {
+        let id = PlatformId::ZteZx279201;
+        let expected = if cfg!(all(
+            feature = "platform-zte-zx279201",
+            feature = "platform-zte-zx279201-zwrt"
+        )) {
+            Err(SelectionError::DriverSelectionAmbiguous(id))
+        } else if cfg!(feature = "platform-zte-zx279201")
+            || cfg!(feature = "platform-zte-zx279201-zwrt")
+        {
+            Ok(id)
+        } else {
+            Err(SelectionError::PlatformNotCompiled(id))
+        };
+        for name in zx279201::BOARD_IDENTITIES {
+            assert_eq!(
+                identify_from_values(Some(name), b"zte,zx279133\0"),
+                expected
+            );
+            assert_eq!(identify_from_values(None, name.as_bytes()), expected);
+        }
+        assert_eq!(
+            identify_from_values(None, b"zte,zx279133\0"),
+            Err(SelectionError::UnknownPlatform)
+        );
+        assert_eq!(
+            identify_from_values(Some("zte,g100p-17n3"), b"zte,zx279201\0"),
+            Err(SelectionError::UnknownPlatform)
+        );
+        for (board, dt) in [
+            (Some("zte,g7615v2"), b"zte,g7615av5\0".as_slice()),
+            (None, b"zte,g7615v2\0zte,g7715v5\0".as_slice()),
+        ] {
+            assert!(matches!(
+                identify_from_values(board, dt),
+                Err(SelectionError::InvalidResources(PlatformId::ZteZx279201, _))
+            ));
+        }
+    }
+
+    #[test]
+    fn zx279201_diagnostics_selection_respects_driver_availability() {
+        let id = PlatformId::ZteZx279201;
+        let expected = if cfg!(all(
+            feature = "platform-zte-zx279201",
+            feature = "platform-zte-zx279201-zwrt"
+        )) {
+            Err(SelectionError::DriverSelectionAmbiguous(id))
+        } else if is_compiled(id) {
+            Ok(id)
+        } else {
+            Err(SelectionError::PlatformNotCompiled(id))
+        };
+        assert_eq!(
+            identify_diagnostics_from_values(Some("zte,g7615av5"), b"zte,zx279133\0"),
+            expected
+        );
+    }
+
+    #[test]
+    fn zx279201_operations_match_only_implemented_single_backend() {
+        let ops = operations(PlatformId::ZteZx279201, false);
+        if cfg!(feature = "platform-zte-zx279201") != cfg!(feature = "platform-zte-zx279201-zwrt") {
+            assert!(ops.optical_control);
+            assert!(ops.omci_mib);
+            assert!(ops.onu_reboot);
+            assert_eq!(
+                ops.bosa_diagnostics,
+                cfg!(feature = "platform-zte-zx279201")
+            );
+            assert_eq!(
+                ops.calibration_profile,
+                Some(fttr_api::PlatformCalibrationProfile::Factory)
+            );
+        } else {
+            assert!(!ops.optical_control);
+            assert!(!ops.omci_mib);
+            assert!(ops.calibration_profile.is_none());
+            assert!(!ops.onu_reboot);
+        }
     }
 }

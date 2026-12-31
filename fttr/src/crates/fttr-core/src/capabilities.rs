@@ -13,6 +13,7 @@ pub fn compiled_for_version(version: &'static str) -> Capabilities {
         PlatformId::H3cHm2004Du,
         PlatformId::FiberhomeAn4475G2,
         PlatformId::TianyiTyfza1,
+        PlatformId::ZteZx279201,
     ]
     .into_iter()
     .filter(|id| crate::platform::is_compiled(*id))

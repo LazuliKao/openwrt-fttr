@@ -13,7 +13,7 @@ pub fn admission_model_for(id: PlatformId) -> Option<NpuAdmissionModel> {
         PlatformId::H3cHm2004Du | PlatformId::FiberhomeAn4475G2 => {
             Some(NpuAdmissionModel::DirectionOnly)
         }
-        PlatformId::TianyiTyfza1 => None,
+        PlatformId::TianyiTyfza1 | PlatformId::ZteZx279201 => None,
     }
 }
 

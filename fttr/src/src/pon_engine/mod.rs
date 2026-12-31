@@ -381,6 +381,8 @@ impl PonEngine {
     #[cfg(any(
         feature = "platform-fiberhome-an4475-g2",
         feature = "platform-tianyi-tyfza1",
+        feature = "platform-zte-zx279201",
+        feature = "platform-zte-zx279201-zwrt",
     ))]
     pub(crate) fn sync_startup_pins(
         &mut self,
@@ -424,6 +426,8 @@ impl PonEngine {
     #[cfg(any(
         feature = "platform-fiberhome-an4475-g2",
         feature = "platform-tianyi-tyfza1",
+        feature = "platform-zte-zx279201",
+        feature = "platform-zte-zx279201-zwrt",
         test
     ))]
     pub(crate) fn confirm_platform_onu_with_rate(

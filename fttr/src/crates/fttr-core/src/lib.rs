@@ -50,6 +50,18 @@ pub mod tianyi_offline;
 #[cfg(feature = "platform-tianyi-tyfza1")]
 pub mod tianyi_optical;
 pub mod ux3326_temp_comp;
+#[cfg(any(
+    feature = "platform-zte-zx279201",
+    feature = "platform-zte-zx279201-zwrt"
+))]
+pub mod zte_calibration;
+#[cfg(any(
+    feature = "platform-zte-zx279201",
+    feature = "platform-zte-zx279201-zwrt"
+))]
+pub mod zte_offline;
+#[cfg(feature = "platform-zte-zx279201-zwrt")]
+pub mod zwrt;
 
 /// Lowercase hex-encoded SHA-256 digest (64 chars).
 ///

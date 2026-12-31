@@ -8,6 +8,7 @@ pub enum PlatformId {
     H3cHm2004Du,
     FiberhomeAn4475G2,
     TianyiTyfza1,
+    ZteZx279201,
 }
 
 impl PlatformId {
@@ -16,6 +17,7 @@ impl PlatformId {
             Self::H3cHm2004Du => "h3c-hm2004-du",
             Self::FiberhomeAn4475G2 => "fiberhome-an4475-g2",
             Self::TianyiTyfza1 => "tianyi-tyfza1",
+            Self::ZteZx279201 => "zte-zx279201",
         }
     }
 }
@@ -66,11 +68,32 @@ const TIANYI_IDENTITIES: &[&str] = &[
 
 impl PlatformId {
     pub const fn descriptor(self) -> PlatformDescriptor {
-        let (vendor, model, identities): (_, _, &[_]) = match self {
-            Self::H3cHm2004Du => ("H3C", "HM2004-DU", &["h3c,hm2004-du"]),
+        let (vendor, model, identities, implementation): (_, _, &[_], _) = match self {
+            Self::H3cHm2004Du => (
+                "H3C",
+                "HM2004-DU",
+                &["h3c,hm2004-du"],
+                PlatformImplementation::Runtime,
+            ),
             // Exact PonWrt board DTS identity, not the original generic AN7581 EVB ID.
-            Self::FiberhomeAn4475G2 => ("FiberHome", "AN4475-G2", &["fiberhome,an4475-g2"]),
-            Self::TianyiTyfza1 => ("Tianyi", "TYFZA1", TIANYI_IDENTITIES),
+            Self::FiberhomeAn4475G2 => (
+                "FiberHome",
+                "AN4475-G2",
+                &["fiberhome,an4475-g2"],
+                PlatformImplementation::Runtime,
+            ),
+            Self::TianyiTyfza1 => (
+                "Tianyi",
+                "TYFZA1",
+                TIANYI_IDENTITIES,
+                PlatformImplementation::Runtime,
+            ),
+            Self::ZteZx279201 => (
+                "ZTE",
+                "ZX279201 GPON mini-OLT",
+                super::zx279201::BOARD_IDENTITIES,
+                PlatformImplementation::Runtime,
+            ),
         };
         PlatformDescriptor {
             id: self,
@@ -79,7 +102,7 @@ impl PlatformId {
             device_tree_compatibles: identities,
             board_names: identities,
             identification: IdentificationStatus::Verified,
-            implementation: PlatformImplementation::Runtime,
+            implementation,
         }
     }
 }
@@ -129,6 +152,16 @@ mod tests {
         let descriptor = PlatformId::FiberhomeAn4475G2.descriptor();
         assert_eq!(descriptor.device_tree_compatibles, &["fiberhome,an4475-g2"]);
         assert_eq!(descriptor.board_names, &["fiberhome,an4475-g2"]);
+        assert_eq!(descriptor.implementation, PlatformImplementation::Runtime);
+    }
+
+    #[test]
+    fn zte_zx279201_descriptor_advertises_runtime() {
+        let descriptor = PlatformId::ZteZx279201.descriptor();
+        assert!(descriptor.device_tree_compatibles.contains(&"zte,g7615av5"));
+        assert!(descriptor.board_names.contains(&"zte,g7615v2"));
+        assert!(descriptor.board_names.contains(&"zte,g7715v5"));
+        assert_eq!(descriptor.identification, IdentificationStatus::Verified);
         assert_eq!(descriptor.implementation, PlatformImplementation::Runtime);
     }
 }

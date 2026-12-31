@@ -30,10 +30,38 @@ pub(crate) fn snapshot(
         .map(|downstream| {
             let port = downstream.number;
             let interface = downstream.interface.clone();
+            let iface_carrier = fs::read_to_string(format!("/sys/class/net/{interface}/carrier"))
+                .is_ok_and(|value| value.trim() == "1");
+            if port == 0 {
+                // Shared aggregate NNI (e.g. ZWRT fttr0) is not bound to a
+                // single ONU-ID; avoid `port - 1` underflow.
+                let o5_count = engine
+                    .active_onus
+                    .iter()
+                    .filter(|onu| onu.state == OnuState::O5Operation)
+                    .count();
+                let carrier = o5_count > 0 && iface_carrier;
+                let link_state = if carrier {
+                    format!("Shared NNI ({o5_count} O5)")
+                } else if iface_carrier {
+                    "Shared NNI (idle)".into()
+                } else {
+                    "Offline".into()
+                };
+                return SwitchPortStatus {
+                    port,
+                    interface,
+                    carrier,
+                    status: if carrier { "UP" } else { "DOWN" }.into(),
+                    onu_id: None,
+                    onu_sn: None,
+                    link_state,
+                    reserved_sn: None,
+                };
+            }
             let onu = engine.active_onus.iter().find(|onu| onu.onu_id == port - 1);
-            let carrier = onu.is_some_and(|onu| onu.state == OnuState::O5Operation)
-                && fs::read_to_string(format!("/sys/class/net/{interface}/carrier"))
-                    .is_ok_and(|value| value.trim() == "1");
+            let carrier =
+                onu.is_some_and(|onu| onu.state == OnuState::O5Operation) && iface_carrier;
             let (onu_id, onu_sn, link_state) = match onu {
                 Some(onu) => {
                     let state = match onu.state {
@@ -155,11 +183,14 @@ pub(crate) fn snapshot(
                 sync: desired.map(fttr_api::DeviceSync::summary),
                 business_status: {
                     let verified = onu.state == OnuState::O5Operation
-                        && fs::read_to_string(format!(
-                            "/sys/class/net/{}/carrier",
-                            engine.resources.interface(onu.onu_id).unwrap_or("unmapped")
-                        ))
-                        .is_ok_and(|value| value.trim() == "1");
+                        && match data_path.forwarding_verified {
+                            Some(verified) => verified,
+                            None => fs::read_to_string(format!(
+                                "/sys/class/net/{}/carrier",
+                                engine.resources.interface(onu.onu_id).unwrap_or("unmapped")
+                            ))
+                            .is_ok_and(|value| value.trim() == "1"),
+                        };
                     service
                         .as_ref()
                         .unwrap_or(&Default::default())

@@ -96,6 +96,11 @@ pub(crate) fn resolve(id: PlatformId) -> Result<&'static dyn PlatformBackend, Se
         PlatformId::FiberhomeAn4475G2 => Ok(&super::fiberhome_an4475_g2::An4475G2),
         #[cfg(feature = "platform-tianyi-tyfza1")]
         PlatformId::TianyiTyfza1 => Ok(&super::tianyi_tyfza1::Tyfza1),
+        #[cfg(any(
+            feature = "platform-zte-zx279201",
+            feature = "platform-zte-zx279201-zwrt"
+        ))]
+        PlatformId::ZteZx279201 => Ok(super::zte_zx279201::resolve()?),
         _ => Err(SelectionError::BackendNotImplemented(id)),
     }
 }
@@ -129,6 +134,7 @@ pub(crate) fn compiled_operations() -> impl Iterator<Item = fttr_api::PlatformOp
         PlatformId::H3cHm2004Du,
         PlatformId::FiberhomeAn4475G2,
         PlatformId::TianyiTyfza1,
+        PlatformId::ZteZx279201,
     ]
     .into_iter()
     .filter_map(|id| resolve(id).ok())

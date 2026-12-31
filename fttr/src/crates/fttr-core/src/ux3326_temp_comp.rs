@@ -27,7 +27,7 @@ pub const fn encode_code10(code: u16) -> [u8; 2] {
 
 /// Map an integer Celsius temperature to a UX3326 84-entry LUT index.
 ///
-/// - When `clamp` is `true` (matching ZTE G7615AV5 `cspd:sub_2D1E8`):
+/// - When `clamp` is `true` (clamping out-of-range inputs):
 ///   `< -38` → `Some(0)`, `> 126` → `Some(83)`, else `Some(((t + 38) >> 1) + 1)`.
 /// - When `clamp` is `false` (matching H3C HM2004-DU):
 ///   `idx = (t + 40) >> 1`; returns `Some(idx)` only for `0..84`, else `None`.

@@ -20,7 +20,8 @@ pub fn run_sync(program: &str, args: &[&str], timeout: Duration) -> io::Result<S
     not(any(
         feature = "platform-h3c-hm2004-du",
         feature = "platform-fiberhome-an4475-g2",
-        feature = "platform-tianyi-tyfza1"
+        feature = "platform-tianyi-tyfza1",
+        feature = "platform-zte-zx279201"
     )),
     allow(dead_code)
 )]
@@ -38,7 +39,8 @@ pub fn run_sync_with_stdin(
     not(any(
         feature = "platform-h3c-hm2004-du",
         feature = "platform-fiberhome-an4475-g2",
-        feature = "platform-tianyi-tyfza1"
+        feature = "platform-tianyi-tyfza1",
+        feature = "platform-zte-zx279201"
     )),
     allow(dead_code)
 )]
