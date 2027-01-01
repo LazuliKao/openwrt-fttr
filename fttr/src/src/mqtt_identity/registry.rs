@@ -107,11 +107,20 @@ impl Registry {
         self.topology_seen = Some(time);
     }
 
+    fn linked_or_verified_serial(&self, mac: &str) -> Option<&String> {
+        self.links.get(mac).or_else(|| {
+            self.verified_reports
+                .iter()
+                .find(|(_, bound_mac)| bound_mac.as_str() == mac)
+                .map(|(serial, _)| serial)
+        })
+    }
+
     pub fn snapshots(&self, time: u64) -> Vec<Snapshot> {
         self.sources
             .iter()
             .map(|(mac, source)| {
-                let serial = self.links.get(mac);
+                let serial = self.linked_or_verified_serial(mac);
                 let mut onus = self.onus.iter().filter(|(_, sn)| Some(*sn) == serial);
                 let onu = match (onus.next(), onus.next()) {
                     (Some((id, _)), None) => Some(*id),
@@ -129,6 +138,12 @@ impl Registry {
                         match automatic_target(&self.sources, &self.links, (sn, time)) {
                             Ok(Some(_)) => "ready",
                             Err(_) => "ambiguous",
+                            Ok(None)
+                                if self.verified_reports.get(sn).map(String::as_str)
+                                    == Some(mac.as_str()) =>
+                            {
+                                "ready"
+                            }
                             Ok(None) => "unmatched",
                         }
                     }
@@ -163,7 +178,20 @@ impl Registry {
         }
         let mut onus = self.onus.values().filter(|sn| sn.as_str() == serial);
         match (onus.next(), onus.next()) {
-            (Some(_), None) => automatic_target(&self.sources, &self.links, (serial, time)),
+            (Some(_), None) => match automatic_target(&self.sources, &self.links, (serial, time)) {
+                Ok(Some(hit)) => Ok(Some(hit)),
+                Err(err) => Err(err),
+                Ok(None) => Ok(self.verified_reports.get(serial).and_then(|mac| {
+                    let (key, source) = self.sources.get_key_value(mac.as_str())?;
+                    (source.last_seen <= time
+                        && time - source.last_seen <= FRESHNESS
+                        && self
+                            .links
+                            .get(mac.as_str())
+                            .is_none_or(|mapped| mapped == serial))
+                    .then_some((key.as_str(), source))
+                })),
+            },
             _ => Ok(None),
         }
     }
@@ -334,48 +362,87 @@ impl Registry {
                 .is_some_and(|seen| seen <= time && time - seen <= FRESHNESS)
     }
 
-    /// Classify a LAN peer MAC learned on the LAN bridge for MQTT admission.
+    /// Classify a LAN peer MAC learned on the bare (untagged) LAN bridge for
+    /// MQTT admission.
     ///
-    /// Once an ONU serial has a verified management MAC (via persisted warm seed
-    /// or verified HL202 telemetry), ONLY that exact management MAC is admitted
-    /// as `VerifiedSubOnu`; every other bridged downstream client MAC on the
-    /// same ONU port is rejected. Non-MQTT ONUs are always denied.
+    /// Preserves strict per-port matching when `self.links` maps the MAC to an
+    /// ONU port. When `self.links` has no entry for the MAC (no per-ONU FDB port
+    /// mapping), fall back only to an already-verified binding or a single
+    /// uniquely online unverified MQTT-eligible ONU so `lan_guard` can verify
+    /// the HL202 telemetry archive (MAC + optical serial) instead of blocking
+    /// onboarding outright.
     #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
     pub(crate) fn classify_lan_mac(&self, mac: &str, time: u64) -> LanMacAdmission {
         if !self.topology_active_at(time) {
             return LanMacAdmission::TopologyUnavailable;
         }
-        let Some(serial) = self.links.get(mac) else {
-            return LanMacAdmission::Denied("peer MAC is not on an active FTTR ONU bridge port");
-        };
-        if self
-            .onus
-            .values()
-            .filter(|sn| sn.as_str() == serial.as_str())
-            .count()
-            != 1
+        if let Some(serial) = self.links.get(mac) {
+            if self
+                .onus
+                .values()
+                .filter(|sn| sn.as_str() == serial.as_str())
+                .count()
+                != 1
+            {
+                return LanMacAdmission::Denied("peer ONU is not uniquely online");
+            }
+            if !self.is_mqtt_eligible_serial(serial) {
+                return LanMacAdmission::Denied("peer ONU does not use FTTR MQTT management");
+            }
+            if let Some(verified_mac) = self.verified_reports.get(serial) {
+                if verified_mac == mac {
+                    return LanMacAdmission::VerifiedSubOnu {
+                        serial: serial.clone(),
+                    };
+                }
+                return LanMacAdmission::Denied(
+                    "peer MAC is a downstream client, not the verified sub-ONU management MAC",
+                );
+            }
+            if self.verified_reports.values().any(|old| old == mac) {
+                return LanMacAdmission::Denied("peer MAC is already bound to another sub-ONU");
+            }
+            return LanMacAdmission::OnboardingCandidate {
+                serial: serial.clone(),
+            };
+        }
+        // No per-ONU port mapping for this MAC: reuse an existing verified
+        // binding if that ONU is uniquely online, or allow onboarding when
+        // exactly one MQTT-eligible ONU is uniquely online and unbound.
+        if let Some((serial, _)) = self
+            .verified_reports
+            .iter()
+            .find(|(_, verified_mac)| verified_mac.as_str() == mac)
         {
-            return LanMacAdmission::Denied("peer ONU is not uniquely online");
-        }
-        if !self.is_mqtt_eligible_serial(serial) {
-            return LanMacAdmission::Denied("peer ONU does not use FTTR MQTT management");
-        }
-        if let Some(verified_mac) = self.verified_reports.get(serial) {
-            if verified_mac == mac {
+            if self.is_mqtt_eligible_serial(serial)
+                && self
+                    .onus
+                    .values()
+                    .filter(|sn| sn.as_str() == serial.as_str())
+                    .count()
+                    == 1
+            {
                 return LanMacAdmission::VerifiedSubOnu {
                     serial: serial.clone(),
                 };
             }
-            return LanMacAdmission::Denied(
-                "peer MAC is a downstream client, not the verified sub-ONU management MAC",
-            );
         }
-        if self.verified_reports.values().any(|old| old == mac) {
-            return LanMacAdmission::Denied("peer MAC is already bound to another sub-ONU");
+        let mut eligible_unbound = self.onus.values().filter(|serial| {
+            self.is_mqtt_eligible_serial(serial)
+                && !self.verified_reports.contains_key(serial.as_str())
+                && self
+                    .onus
+                    .values()
+                    .filter(|sn| sn.as_str() == serial.as_str())
+                    .count()
+                    == 1
+        });
+        if let (Some(serial), None) = (eligible_unbound.next(), eligible_unbound.next()) {
+            return LanMacAdmission::OnboardingCandidate {
+                serial: serial.clone(),
+            };
         }
-        LanMacAdmission::OnboardingCandidate {
-            serial: serial.clone(),
-        }
+        LanMacAdmission::Denied("peer MAC is not on an active FTTR ONU bridge port")
     }
 
     /// Promote a cold-start onboarding candidate to the ONU's verified management
@@ -412,7 +479,7 @@ impl Registry {
                 .filter(|sn| sn.as_str() == serial.as_str())
                 .count()
                 != 1
-            || self.links.get(&mac).map(String::as_str) != Some(serial.as_str())
+            || self.links.get(&mac).is_some_and(|mapped| mapped != &serial)
         {
             return false;
         }
@@ -422,13 +489,7 @@ impl Registry {
         if self.verified_reports.values().any(|old| old == &mac) {
             return false;
         }
-        let other_fresh_source = self.sources.iter().any(|(other_mac, source)| {
-            other_mac != &mac
-                && source.last_seen <= time
-                && time - source.last_seen <= FRESHNESS
-                && self.links.get(other_mac).map(String::as_str) == Some(serial.as_str())
-        });
-        if other_fresh_source || self.verified_reports.len() >= 64 {
+        if self.verified_reports.len() >= 64 {
             return false;
         }
         self.verified_reports.insert(serial, mac);

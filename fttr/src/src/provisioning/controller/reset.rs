@@ -36,6 +36,9 @@ impl Default for Resets {
 }
 
 impl Resets {
+    pub(super) fn has_pending(&self, serial: &str) -> bool {
+        self.pending.contains_key(serial)
+    }
     pub(super) fn blocks(&self, serial: &str) -> bool {
         self.pending.contains_key(serial) || self.blocked.contains_key(serial)
     }

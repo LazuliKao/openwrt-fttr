@@ -120,33 +120,49 @@ pub(super) fn collect() {
     }
 }
 
-pub(crate) fn external_command_allowed(serial: &str) -> bool {
+pub(crate) fn external_command_blocker(serial: &str) -> Option<(&'static str, &'static str)> {
     let c = coordinator().lock().unwrap();
-    !c.load_blocked
-        && c.persistence_error.is_none()
-        && !c
-            .records
-            .values()
-            .any(|r| r.optical_sn == serial && (r.write_pending.is_some() || r.worker.is_some()))
+    if c.records
+        .values()
+        .any(|r| r.optical_sn == serial && r.worker.is_some())
+    {
+        return Some((
+            "bootstrap_worker_active",
+            "bootstrap worker is currently running for this device",
+        ));
+    }
+    None
+}
+
+fn quarantine_corrupt_state(path: &str, reason: &str) {
+    let backup = format!("{path}.corrupt");
+    match std::fs::rename(path, &backup) {
+        Ok(()) => {
+            eprintln!("[WARN] bootstrap state invalid ({reason}); quarantined {path} to {backup}")
+        }
+        Err(err) => eprintln!(
+            "[WARN] bootstrap state invalid ({reason}); failed to quarantine {path}: {err}"
+        ),
+    }
 }
 
 static COORDINATOR: OnceLock<Mutex<Coordinator>> = OnceLock::new();
 fn coordinator() -> &'static Mutex<Coordinator> {
     COORDINATOR.get_or_init(|| {
         let mut c = Coordinator::default();
-        let bytes = storage::read(state_path());
+        let path = state_path();
+        let bytes = storage::read(&path);
         match bytes {
             Ok(bytes) => match decode_records(&bytes) {
                 Ok(records) => c.records = records,
                 Err(e) => {
-                    c.load_blocked = true;
-                    c.persistence_error = Some(format!("bootstrap state decode: {e}"));
+                    quarantine_corrupt_state(&path, &e.to_string());
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => {
-                c.load_blocked = true;
                 c.persistence_error = Some(format!("bootstrap state read: {e}"));
+                eprintln!("[WARN] bootstrap state read failed: {e}; continuing with empty state");
             }
         }
         c.restart(now());

@@ -133,14 +133,22 @@ pub(crate) fn wake_device(device: &str) {
     }
     WAKE.notify_one();
 }
-pub(crate) fn external_write_allowed(serial: &str) -> bool {
+pub(crate) fn external_write_blocker(serial: &str) -> Option<(&'static str, &'static str)> {
     let c = controller().lock().unwrap();
-    c.config
-        .devices
-        .iter()
-        .find(|d| d.optical_sn == serial)
-        .is_some_and(|d| !c.unresolved_owner(d) && !c.resets.blocks(serial))
-        && !c.snapshots.as_ref().is_some_and(|s| s.blocked())
+    if c.operations.values().any(|op| {
+        op.device.optical_sn == serial
+            && op.stage != OperationPhase::Completed
+            && op.stage != OperationPhase::Interrupted
+    }) {
+        return Some((
+            "active_operation",
+            "device has an active provisioning operation in progress",
+        ));
+    }
+    if c.resets.has_pending(serial) {
+        return Some(("active_reset", "device has an active reset in progress"));
+    }
+    None
 }
 
 struct AcsExecution {
