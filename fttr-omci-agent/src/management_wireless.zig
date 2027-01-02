@@ -159,7 +159,7 @@ fn set(ctx: *uci.Context, section: []const u8, option: []const u8, desired: ?[]c
 fn managedName(name: []const u8) bool {
     const prefix = "fttr_w_";
     if (name.len != prefix.len + 8 or !std.mem.startsWith(u8, name, prefix)) return false;
-    for (name[prefix.len..]) |c| if (!(c >= 'a' and c <= 'z' or c >= '2' and c <= '7')) return false;
+    for (name[prefix.len..]) |c| if (!((c >= 'a' and c <= 'z') or (c >= '2' and c <= '7'))) return false;
     return true;
 }
 
