@@ -120,18 +120,27 @@ pub(super) fn collect() {
     }
 }
 
-pub(crate) fn external_command_blocker(serial: &str) -> Option<(&'static str, &'static str)> {
-    let c = coordinator().lock().unwrap();
-    if c.records
-        .values()
-        .any(|r| r.optical_sn == serial && r.worker.is_some())
-    {
-        return Some((
-            "bootstrap_worker_active",
-            "bootstrap worker is currently running for this device",
-        ));
+impl Coordinator {
+    fn external_command_blocker(&self, serial: &str) -> Option<(&'static str, &'static str)> {
+        if self
+            .records
+            .values()
+            .any(|r| r.optical_sn == serial && r.worker.is_some())
+        {
+            return Some((
+                "bootstrap_worker_active",
+                "bootstrap worker is currently running for this device",
+            ));
+        }
+        None
     }
-    None
+}
+
+pub(crate) fn external_command_blocker(serial: &str) -> Option<(&'static str, &'static str)> {
+    coordinator()
+        .lock()
+        .unwrap()
+        .external_command_blocker(serial)
 }
 
 fn quarantine_corrupt_state(path: &str, reason: &str) {
@@ -1895,5 +1904,34 @@ mod tests {
             public_url("http://user:secret@192.0.2.1:7547/cwmp"),
             "http://192.0.2.1:7547/cwmp"
         );
+    }
+
+    #[test]
+    fn external_command_blocker_ignores_stale_write_pending_and_quarantines_corrupt_state() {
+        let mut c = active_record();
+        let serial = c.records["test-device"].optical_sn.clone();
+        c.records.get_mut("test-device").unwrap().write_pending = Some(7);
+        c.records.get_mut("test-device").unwrap().worker = None;
+        c.load_blocked = true;
+        c.persistence_error = Some("corrupt".into());
+        assert_eq!(c.external_command_blocker(&serial), None);
+
+        c.records.get_mut("test-device").unwrap().worker = Some(7);
+        assert_eq!(
+            c.external_command_blocker(&serial).map(|(code, _)| code),
+            Some("bootstrap_worker_active")
+        );
+
+        let dir = crate::provisioning::storage::test_io::registry_directory(
+            "/tmp/fttr-bootstrap-quarantine-test",
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = format!("{dir}/bootstrap.json");
+        let backup = format!("{path}.corrupt");
+        std::fs::write(&path, b"{not-json").unwrap();
+        quarantine_corrupt_state(&path, "syntax error");
+        assert!(!std::path::Path::new(&path).exists());
+        assert!(std::path::Path::new(&backup).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

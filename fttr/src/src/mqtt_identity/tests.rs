@@ -315,3 +315,29 @@ fn explicit_non_mqtt_device_policy_overrides_h3ct_prefix() {
         LanMacAdmission::Denied(_)
     ));
 }
+
+#[cfg(feature = "mqtt")]
+#[test]
+fn bare_bridge_rejects_mac_bound_to_offline_onu_instead_of_falling_through() {
+    let mut reg = Registry::new("bare-bridge-test".into());
+    reg.seed_verified_report("H3CT00000001", "02AA00000001");
+    // Only ONU B (unbound, MQTT-eligible) is online; no per-ONU FDB links exist.
+    reg.update_topology(
+        BTreeMap::from([(2, "H3CT00000002".into())]),
+        Ok(BTreeMap::new()),
+        100,
+    );
+
+    // A new unknown MAC can onboard onto the sole unbound online ONU.
+    assert_eq!(
+        reg.classify_lan_mac("02AA00000002", 100),
+        LanMacAdmission::OnboardingCandidate {
+            serial: "H3CT00000002".into()
+        }
+    );
+    // A MAC already bound to offline ONU A must be denied, not reassigned to ONU B.
+    assert!(matches!(
+        reg.classify_lan_mac("02AA00000001", 100),
+        LanMacAdmission::Denied(_)
+    ));
+}

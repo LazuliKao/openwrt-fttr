@@ -426,6 +426,7 @@ impl Registry {
                     serial: serial.clone(),
                 };
             }
+            return LanMacAdmission::Denied("peer MAC is already bound to another sub-ONU");
         }
         let mut eligible_unbound = self.onus.values().filter(|serial| {
             self.is_mqtt_eligible_serial(serial)

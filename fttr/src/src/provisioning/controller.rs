@@ -133,22 +133,27 @@ pub(crate) fn wake_device(device: &str) {
     }
     WAKE.notify_one();
 }
+impl Controller {
+    fn external_write_blocker(&self, serial: &str) -> Option<(&'static str, &'static str)> {
+        if self.operations.values().any(|op| {
+            op.device.optical_sn == serial
+                && op.stage != OperationPhase::Completed
+                && op.stage != OperationPhase::Interrupted
+        }) {
+            return Some((
+                "active_operation",
+                "device has an active provisioning operation in progress",
+            ));
+        }
+        if self.resets.has_pending(serial) {
+            return Some(("active_reset", "device has an active reset in progress"));
+        }
+        None
+    }
+}
+
 pub(crate) fn external_write_blocker(serial: &str) -> Option<(&'static str, &'static str)> {
-    let c = controller().lock().unwrap();
-    if c.operations.values().any(|op| {
-        op.device.optical_sn == serial
-            && op.stage != OperationPhase::Completed
-            && op.stage != OperationPhase::Interrupted
-    }) {
-        return Some((
-            "active_operation",
-            "device has an active provisioning operation in progress",
-        ));
-    }
-    if c.resets.has_pending(serial) {
-        return Some(("active_reset", "device has an active reset in progress"));
-    }
-    None
+    controller().lock().unwrap().external_write_blocker(serial)
 }
 
 struct AcsExecution {
@@ -2575,5 +2580,22 @@ mod tests {
         );
         assert_eq!(blocked[1].device, "hl202_b");
         assert!(blocked[1].name.is_none());
+    }
+
+    #[test]
+    fn external_write_blocker_allows_unmanaged_and_blocks_only_active_work() {
+        let mut c = Controller::default();
+        assert_eq!(c.external_write_blocker("TEST00009999"), None);
+
+        let op = operation(OperationPhase::Writing, false);
+        let serial = op.device.optical_sn.clone();
+        c.operations.insert(op.device.id.clone(), op);
+        assert_eq!(
+            c.external_write_blocker(&serial).map(|(code, _)| code),
+            Some("active_operation")
+        );
+
+        c.operations.get_mut("child").unwrap().stage = OperationPhase::Interrupted;
+        assert_eq!(c.external_write_blocker(&serial), None);
     }
 }
