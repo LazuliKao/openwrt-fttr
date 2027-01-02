@@ -23,7 +23,7 @@ use std::{
 
 pub const DEVICE_PATH: &str = "/dev/zx279201";
 pub const ADDR_MASK: u32 = 0x01FF_FFFF;
-pub const UAPI_VERSION: u32 = 3;
+pub const UAPI_VERSION: u32 = 4;
 
 pub const TPID_OMCI: u16 = crate::platform::zx279201::TPID_OMCI;
 pub const TPID_ETH: u16 = 0x0702;
@@ -171,7 +171,8 @@ impl Zx279201 {
         Ok(())
     }
 
-    /// Ask the kernel to purge flows referencing this GEM.
+    /// Synchronously purge hardware-offloaded flows referencing this GEM.
+    /// Returns an error if the datapath is unbound or hardware invalidation fails.
     pub fn flush_gem(&self, gem_id: u16) -> io::Result<()> {
         // SAFETY: the ioctl consumes a pointer to a single u16.
         let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), IOC_FLUSH_GEM, &gem_id) };

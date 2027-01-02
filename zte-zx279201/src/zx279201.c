@@ -69,6 +69,7 @@ struct zx279201_state {
 	struct mutex rx_ioctl_lock;
 	struct mutex owner_lock;
 	bool needs_park;
+	bool needs_flush;
 	struct zx279201_frame *tx_ioctl_buf;
 	struct zx279201_frame *rx_ioctl_buf;
 	u32 rx_ioctl_dirty_len;
@@ -208,7 +209,7 @@ static bool zx279201_lookup_offload_gem(void *priv, u16 gem_id)
 	struct net_device *vdev;
 
 	if (!ndev || !READ_ONCE(st->rx_reader) || !netif_running(ndev) ||
-	    !gem_id || gem_id > VLAN_VID_MASK)
+	    !gem_id || gem_id >= VLAN_VID_MASK)
 		return false;
 
 	/* Invoked under RCU read lock by zx279132_np_offload. */
@@ -274,9 +275,15 @@ static int zx279201_net_open(struct net_device *ndev)
 
 static int zx279201_net_stop(struct net_device *ndev)
 {
+	int ret;
+
 	netif_stop_queue(ndev);
 	netif_carrier_off(ndev);
-	zx279132_eth_miniolt_offload_flush(ZX279132_MINIOLT_FLUSH_ALL);
+	ret = zx279132_eth_miniolt_offload_flush(&g_zx201,
+						 ZX279132_MINIOLT_FLUSH_ALL);
+	if (ret && ret != -ENODEV)
+		netdev_err(ndev, "failed to flush FTTR offload flows on stop: %d\n",
+			   ret);
 	return 0;
 }
 
@@ -576,10 +583,7 @@ static long zx279201_do_ioctl(struct file *file, unsigned int cmd,
 			return -EFAULT;
 		if (!gem || gem >= VLAN_VID_MASK)
 			return -EINVAL;
-		if (!zx279132_eth_miniolt_bound(&g_zx201))
-			return -ENODEV;
-		zx279132_eth_miniolt_offload_flush(gem);
-		return 0;
+		return zx279132_eth_miniolt_offload_flush(&g_zx201, gem);
 	}
 	default:
 		return -ENOTTY;
@@ -647,10 +651,20 @@ static long zx279201_ioctl(struct file *file, unsigned int cmd,
 	} else if (!g_zx201.rx_reader) {
 		if (!zx279132_eth_chip201_present()) {
 			ret = -ENODEV;
-		} else if (g_zx201.needs_park) {
-			ret = zx279201_park();
-			if (!ret)
-				g_zx201.needs_park = false;
+		} else {
+			if (g_zx201.needs_park) {
+				ret = zx279201_park();
+				if (!ret)
+					g_zx201.needs_park = false;
+			}
+			if (!ret && g_zx201.needs_flush) {
+				ret = zx279132_eth_miniolt_offload_flush(
+					&g_zx201, ZX279132_MINIOLT_FLUSH_ALL);
+				if (!ret || ret == -ENODEV) {
+					g_zx201.needs_flush = false;
+					ret = 0;
+				}
+			}
 		}
 		if (!ret) {
 			spin_lock_irqsave(&g_zx201.rx_lock, flags);
@@ -713,7 +727,18 @@ static int zx279201_release(struct inode *inode, struct file *file)
 			else
 				g_zx201.needs_park = false;
 		}
-		zx279132_eth_miniolt_offload_flush(ZX279132_MINIOLT_FLUSH_ALL);
+		{
+			int ret = zx279132_eth_miniolt_offload_flush(
+				&g_zx201, ZX279132_MINIOLT_FLUSH_ALL);
+
+			if (ret && ret != -ENODEV) {
+				pr_err("zx279201: failed to flush owner offload flows: %d\n",
+				       ret);
+				g_zx201.needs_flush = true;
+			} else {
+				g_zx201.needs_flush = false;
+			}
+		}
 		wake_up_interruptible_all(&g_zx201.rx_wq);
 	}
 	mutex_unlock(&g_zx201.owner_lock);

@@ -12,7 +12,7 @@
  */
 #define ZX279201_ADDR_MASK	0x01FFFFFFU
 #define ZX279201_DEVICE_NAME	"zx279201"
-#define ZX279201_UAPI_VERSION	3U
+#define ZX279201_UAPI_VERSION	4U
 
 /* Internal TPID values for companion frame demultiplexing */
 #define ZX279201_TPID_OMCI	0x0701U
@@ -61,6 +61,11 @@ struct zx279201_frame {
 #define ZX279201_IOC_RX_FRAME	_IOR(ZX279201_IOC_MAGIC, 0x06, struct zx279201_frame)
 /* Idempotent claim, exclusive until the owning file description closes. */
 #define ZX279201_IOC_CLAIM	_IO(ZX279201_IOC_MAGIC, 0x07)
+/*
+ * Synchronously purge offloaded flows referencing this GEM (1..4094).
+ * Returns 0 only after matching hardware entries are invalidated; returns a
+ * negative errno (e.g. -ENODEV or -ETIMEDOUT) if unbound or purge fails.
+ */
 #define ZX279201_IOC_FLUSH_GEM	_IOW(ZX279201_IOC_MAGIC, 0x08, __u16)
 
 #endif /* _UAPI_ZX279201_H */

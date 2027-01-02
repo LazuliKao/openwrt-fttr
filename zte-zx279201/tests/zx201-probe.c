@@ -11,7 +11,7 @@
 
 #include "../src/zx279201-uapi.h"
 
-_Static_assert(ZX279201_UAPI_VERSION == 3, "unexpected UAPI revision");
+_Static_assert(ZX279201_UAPI_VERSION == 4, "unexpected UAPI revision");
 _Static_assert(sizeof(struct zx279201_info) == 16, "info layout");
 _Static_assert(sizeof(struct zx279201_stats) == 32, "stats layout");
 _Static_assert(sizeof(struct zx279201_reg_io) == 8, "register I/O layout");

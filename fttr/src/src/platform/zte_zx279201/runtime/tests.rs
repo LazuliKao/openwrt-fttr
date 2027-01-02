@@ -776,6 +776,63 @@ fn shutdown_parks_tx_and_retries_failed_purge_before_restoring_mac() {
 }
 
 #[test]
+fn retirement_blocks_onu_id_reuse_while_gem_flush_fails() {
+    let hw = Arc::new(FakeHardware::idle());
+    let rt = Zx201Runtime::with_hardware(hw.clone());
+    rt.initialize(true).unwrap();
+
+    hw.ploamu_queue
+        .lock()
+        .unwrap()
+        .extend([(Some(false), sn_entry()), (Some(true), ranging_entry(0))]);
+    rt.run_discovery_cycle(true).unwrap();
+    let old_epoch = rt.ensure_epoch(0, None).unwrap();
+
+    hw.fail_gem_flush.store(true, Ordering::Relaxed);
+    let err = rt.retire_onu(0, old_epoch).unwrap_err();
+    assert!(err.to_string().contains("GEM flush"));
+    assert!(rt.active_slots().unwrap().is_empty());
+    assert!(rt.ensure_epoch(0, Some(old_epoch)).is_err());
+    assert_eq!(
+        rt.state.lock().unwrap().registry.retiring_slots().count(),
+        1
+    );
+
+    // A newly discovered peer must not reuse ONU-ID 0 while GEM flush is unconfirmed.
+    // Discovery still registers the peer on ONU-ID 1 and surfaces the pending flush error.
+    let mut peer = sn_entry();
+    peer.payload[4] ^= 1;
+    hw.ploamu_queue
+        .lock()
+        .unwrap()
+        .extend([(Some(false), peer), (Some(true), ranging_entry(1))]);
+    let disc_err = rt.run_discovery_cycle(true).unwrap_err();
+    assert!(disc_err.to_string().contains("GEM flush"));
+    let active = rt.active_slots().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].onu_id, 1);
+
+    // Once hardware GEM flush succeeds on retry, ONU-ID 0 leaves retirement and can be reused.
+    hw.fail_gem_flush.store(false, Ordering::Relaxed);
+    rt.state.lock().unwrap().next_retirement_retry = None;
+    assert!(!rt.poll_ploamu_events().unwrap().map_changed);
+    assert_eq!(
+        rt.state.lock().unwrap().registry.retiring_slots().count(),
+        0
+    );
+
+    let mut third = sn_entry();
+    third.payload[4] ^= 2;
+    hw.ploamu_queue
+        .lock()
+        .unwrap()
+        .extend([(Some(false), third), (Some(true), ranging_entry(0))]);
+    rt.run_discovery_cycle(true).unwrap();
+    assert!(rt.ensure_epoch(0, None).unwrap() > old_epoch);
+    rt.shutdown().unwrap();
+}
+
+#[test]
 fn acknowledged_reboot_blocks_only_its_serial_until_holdoff_expires() {
     let hw = Arc::new(FakeHardware::idle());
     let rt = Zx201Runtime::with_hardware(hw.clone());
