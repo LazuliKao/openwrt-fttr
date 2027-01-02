@@ -158,9 +158,19 @@ mod tests {
     #[test]
     fn zte_zx279201_descriptor_advertises_runtime() {
         let descriptor = PlatformId::ZteZx279201.descriptor();
-        assert!(descriptor.device_tree_compatibles.contains(&"zte,g7615av5"));
-        assert!(descriptor.board_names.contains(&"zte,g7615v2"));
-        assert!(descriptor.board_names.contains(&"zte,g7715v5"));
+        for board in [
+            "zte,g7615av5",
+            "zte,g7615v2",
+            "zte,g7715v5",
+            "zte,g100p-17n3",
+            "zte,zx279201",
+        ] {
+            assert!(
+                descriptor.device_tree_compatibles.contains(&board),
+                "{board}"
+            );
+            assert!(descriptor.board_names.contains(&board), "{board}");
+        }
         assert_eq!(descriptor.identification, IdentificationStatus::Verified);
         assert_eq!(descriptor.implementation, PlatformImplementation::Runtime);
     }

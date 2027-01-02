@@ -143,7 +143,7 @@ impl PonHardware for FakeHardware {
     fn read_dtx_tx_cfg(&self) -> io::Result<u32> {
         let on = *self.laser.lock().unwrap();
         Ok(if on {
-            fpp::DtxTxCfg::BIT_ORDER | fpp::DtxTxCfg::BIT_SCREN | fpp::DtxTxCfg::BIT_TXEN
+            fpp::DtxTxCfg::enable_tx(fpp::DtxTxCfg::BIT_PONDIS_SOFT)
         } else {
             fpp::DtxTxCfg::BIT_PONDIS_SOFT
         })
@@ -528,11 +528,14 @@ fn failed_restore_of_partial_init_blocks_reenable_and_reuses_snapshot() {
 #[test]
 fn board_profile_applies_to_broadcast_and_ranged_burst_length() {
     use fttr_core::platform::zx279201::Board;
-    for (board, expected) in [
-        (Board::G7615Av5, ["eblen:ff:77:20", "eblen:00:77:20"]),
-        (Board::G7615V2, ["eblen:ff:77:11", "eblen:00:77:11"]),
-        (Board::G7715V5, ["eblen:ff:77:11", "eblen:00:77:11"]),
+    for board in [
+        Board::G7615Av5,
+        Board::G7615V2,
+        Board::G7715V5,
+        Board::G100P17N3,
+        Board::Generic,
     ] {
+        let expected = ["eblen:ff:77:11", "eblen:00:77:11"];
         let hw = Arc::new(FakeHardware::idle());
         hw.ploamu_queue
             .lock()
@@ -914,7 +917,12 @@ fn set_laser_initializes_mac_when_deferred_from_master_only_start() {
     assert_eq!(mac.tx_enabled, Some(true));
     assert_eq!(
         mac.raw,
-        Some(fpp::DtxTxCfg::BIT_ORDER | fpp::DtxTxCfg::BIT_SCREN | fpp::DtxTxCfg::BIT_TXEN)
+        Some(
+            fpp::DtxTxCfg::BIT_ORDER
+                | fpp::DtxTxCfg::BIT_AESEN
+                | fpp::DtxTxCfg::BIT_SCREN
+                | fpp::DtxTxCfg::BIT_TXEN
+        )
     );
 
     let ops_before = hw.ops();

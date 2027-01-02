@@ -17,7 +17,18 @@ pub enum Board {
     G7615Av5,
     G7615V2,
     G7715V5,
+    G100P17N3,
+    /// Uncatalogued ZX279201 board admitted via generic GPON profile.
+    Generic,
 }
+
+/// Known ZX279201 board variants.
+pub const KNOWN_BOARDS: [Board; 4] = [
+    Board::G7615Av5,
+    Board::G7615V2,
+    Board::G7715V5,
+    Board::G100P17N3,
+];
 
 #[cfg(feature = "platform-zte-zx279201")]
 pub struct OpticsSpec {
@@ -67,6 +78,8 @@ pub(super) const BOARD_IDENTITIES: &[&str] = &[
     Board::G7615Av5.name(),
     Board::G7615V2.name(),
     Board::G7715V5.name(),
+    Board::G100P17N3.name(),
+    Board::Generic.name(),
 ];
 
 impl Board {
@@ -75,6 +88,8 @@ impl Board {
             Self::G7615Av5 => "zte,g7615av5",
             Self::G7615V2 => "zte,g7615v2",
             Self::G7715V5 => "zte,g7715v5",
+            Self::G100P17N3 => "zte,g100p-17n3",
+            Self::Generic => "zte,zx279201",
         }
     }
 
@@ -82,11 +97,13 @@ impl Board {
         names: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, SelectionError> {
         let mut selected = None;
+        let mut saw_generic = false;
         for name in names {
-            if let Some(board) = [Self::G7615Av5, Self::G7615V2, Self::G7715V5]
-                .into_iter()
-                .find(|board| board.name() == name)
-            {
+            if name == Self::Generic.name() {
+                saw_generic = true;
+                continue;
+            }
+            if let Some(board) = KNOWN_BOARDS.into_iter().find(|board| board.name() == name) {
                 if selected.is_some_and(|previous| previous != board) {
                     return Err(SelectionError::InvalidResources(
                         PlatformId::ZteZx279201,
@@ -96,15 +113,43 @@ impl Board {
                 selected = Some(board);
             }
         }
-        selected.ok_or(SelectionError::UnknownPlatform)
+        if let Some(board) = selected {
+            Ok(board)
+        } else if saw_generic {
+            Ok(Self::Generic)
+        } else {
+            Err(SelectionError::UnknownPlatform)
+        }
+    }
+
+    pub(super) fn identify_or_generic<'a>(
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, SelectionError> {
+        match Self::identify(names) {
+            Ok(board) => Ok(board),
+            Err(SelectionError::UnknownPlatform) => Ok(Self::Generic),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Return the raw OpenWrt board name when present, falling back to the
+    /// detected `Board::name()`.
+    pub fn detect_board_name() -> Option<String> {
+        let (board, _) = super::read_identities();
+        if let Some(raw) = board.as_deref().map(super::trim_board) {
+            if !raw.is_empty() {
+                return Some(raw.to_owned());
+            }
+        }
+        Self::detect().ok().map(|b| b.name().to_owned())
     }
 
     pub fn detect() -> Result<Self, SelectionError> {
         Self::detect_for(false)
     }
 
-    /// Diagnostic-only identity lookup. Still requires exact board/DT matches,
-    /// but permits a read-only diagnostics build where the runtime is absent.
+    /// Diagnostic-only identity lookup. Permits read-only diagnostics builds
+    /// while using the same ZX279201 board identification rules.
     pub fn detect_diagnostics() -> Result<Self, SelectionError> {
         Self::detect_for(true)
     }
@@ -125,15 +170,15 @@ impl Board {
         }
         let (board, dt) = super::read_identities();
         let identified = if diagnostics {
-            super::identify_diagnostics_from_values(board.as_deref(), &dt)
+            super::detect_diagnostics()
         } else {
-            super::identify_from_values(board.as_deref(), &dt)
+            super::detect()
         };
         let detected = identified.and_then(|id| {
             if id != PlatformId::ZteZx279201 {
                 return Err(SelectionError::UnknownPlatform);
             }
-            Self::identify(
+            Self::identify_or_generic(
                 board
                     .as_deref()
                     .map(super::trim_board)
@@ -148,7 +193,7 @@ impl Board {
     pub const fn spec(self) -> &'static BoardSpec {
         match self {
             Self::G7615Av5 => &AV5,
-            Self::G7615V2 | Self::G7715V5 => &STANDARD,
+            Self::G7615V2 | Self::G7715V5 | Self::G100P17N3 | Self::Generic => &STANDARD,
         }
     }
 }

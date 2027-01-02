@@ -44,7 +44,7 @@ pub use bwmap::{
 #[cfg(feature = "platform-zte-zx279201")]
 pub(super) use mac::{capture_gpon_init_state, configure_gpon_mac};
 #[cfg(feature = "platform-zte-zx279201-zwrt")]
-pub(super) use mac::{configure_gpon_receiver, init_gpon_scheduler};
+pub(super) use mac::{configure_gpon_mac_core, SavedGponMacCore};
 pub use mac::{
     decode_omci_eth_frame, encode_omci_eth_frame, init_gpon_mac_native, probe_gpon_dtx,
     set_laser_enabled, DtxProbeResult, DtxTxCfg, MacSnapshot, SavedGponMacState,

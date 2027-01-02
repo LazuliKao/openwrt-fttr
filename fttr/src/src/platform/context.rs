@@ -58,16 +58,6 @@ impl PlatformContext {
     }
     pub fn detect() -> Result<Self, SelectionError> {
         let id = super::runtime::detect()?;
-        #[cfg(all(
-            feature = "platform-zte-zx279201-zwrt",
-            not(feature = "platform-zte-zx279201")
-        ))]
-        if id == PlatformId::ZteZx279201 {
-            use fttr_core::platform::zx279201::Board;
-            let board = Board::detect().map_err(|_| SelectionError::IdentificationPending(id))?;
-            super::zte_zx279201::driver::zwrt::profile::admit(board)
-                .map_err(|_| SelectionError::BackendNotImplemented(id))?;
-        }
         Self::resolve(id)
     }
     pub fn id(self) -> PlatformId {

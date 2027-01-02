@@ -57,6 +57,8 @@ pub const REG_NO_MESSAGE_CNT: u32 = 0x0003_0235;
 pub const REG_URX_INIT_DONE: u32 = 0x0003_0236;
 pub const REG_URX_RXSTS: u32 = 0x0003_0240;
 pub const REG_URX_PON_201: u32 = 0x0003_0251;
+/// `nbcdr_reg` (`[16]=bcdr_pol`, `[15:8]=bcdr_width`, `[7:0]=bcdr_wait`).
+pub const REG_URX_NBCDR: u32 = 0x0003_028b;
 pub const REG_URX_OPT_RSTCFG: u32 = 0x0003_0290;
 pub const REG_URX_BCDR_RSTCFG: u32 = 0x0003_0291;
 pub const REG_URX_BCDR_SETCFG: u32 = 0x0003_0292;
@@ -68,6 +70,8 @@ pub const REG_DTX_TX_CFG: u32 = 0x0003_0400;
 pub const REG_DTX_SUPERCNT: u32 = 0x0003_0401;
 pub const REG_DTX_PSYNC_CFG: u32 = 0x0003_0410;
 pub const GPON_PSYNC_VALUE: u32 = 0xb6ab_31e0;
+/// `dtx_idle_level` (`[24:16]=thrsvh_up`, `[8:0]=thrsvh_down`).
+pub const REG_DTX_IDLE_LEVEL: u32 = 0x0003_0413;
 pub const REG_DGTC_BWM_CNT: u32 = 0x0003_0486;
 /// `desp_in_fifo_gap` (`[7:0]=afull_gap`).
 pub const REG_DESP_IN_FIFO_GAP: u32 = 0x0003_04ec;
@@ -93,6 +97,8 @@ pub const REG_DBA_CYCMAPB_G: u32 = 0x0003_0a42;
 pub const REG_DBA_CBAC: u32 = 0x0003_0a44;
 pub const REG_DBA_TMCTRL: u32 = 0x0003_0a45;
 pub const REG_DBA_CBAS: u32 = 0x0003_0a80;
+/// `sym_gpon_cfg` (`[1]=reg2ba_sym_mode_sel`, `[0]=reg2ba_mix_mode_en`).
+pub const REG_DBA_SYM_GPON_CFG: u32 = 0x0003_0a8c;
 pub const REG_DBA_CPU_CTRL: u32 = 0x0003_0aca;
 pub const REG_DBA_PLOAM_CTRL: u32 = 0x0003_0ad2;
 /// `dba_plo_byte1_g` (word `0x030ad4`).
@@ -100,6 +106,15 @@ pub const REG_DBA_PLO_BYTE_G: u32 = 0x0003_0ad4;
 /// `dba_plo_byte1_g2` (word `0x030adc`).
 pub const REG_DBA_PLO_BYTE_G2: u32 = 0x0003_0adc;
 pub const REG_DBA_CHS: u32 = 0x0003_0b00;
+
+/// GPON `dba_ploam_ctrl` for CPU static BWmap (`ploam_en=1, time=1`).
+pub const DBA_PLOAM_CTRL_STATIC_BWMAP: u32 = 0x0000_0011;
+/// GPON `dba_tmctrl` for CPU static BWmap (`timer_cnt=1, tmren=0`).
+pub const DBA_TMCTRL_STATIC_BWMAP: u32 = 0x0002_0000;
+/// GPON `dba_plo_byte1_g` default (`plo=0x31, fec_en1=1`).
+pub const DBA_PLO_BYTE_G_DEFAULT: u32 = 0x3101_3100;
+/// Rev0 / 8221 `dba_plo_byte1_g2` default (`plo1=0x51, fec_en1=1, plo0=0x42`).
+pub const DBA_PLO_BYTE_G2_8221: u32 = 0x5101_4200;
 
 /// `dba_cbac` (`0x030a44`) bits.
 /// `cbardy_g` and `cbardy_xg` are hardware read-only (RO); only `cbae` and `swovr` are RW.
@@ -139,11 +154,24 @@ pub(super) const URX_ONU_ALARM_ENTRIES: u8 = 128;
 pub const DBA_MAPA_GPON_MEM_ID: u8 = 0;
 pub const DBA_MAPB_GPON_MEM_ID: u8 = 1;
 
-/// `ursm_ind_*` / `rsmcon_0` indirect access registers.
+/// `ursm_ind_*` / `rsm_cfg_len_0` / `rsmcon_0` / `omcfg_0` registers.
 pub const REG_URSM_IND_CMD_G_FPP: u32 = 0x0004_1005;
 pub const REG_URSM_IND_STA_G_FPP: u32 = 0x0004_1006;
 pub const REG_URSM_IND_DATA0_G_FPP: u32 = 0x0004_1007;
+/// `rsm_cfg_len_0` (`[25:16]=gpon0_minps`, `[13:0]=gpon0_maxps`).
+pub const REG_URSM_ETH_CFG_LEN: u32 = 0x0004_1008;
 pub const REG_RSMCON_0_G_FPP: u32 = 0x0004_1009;
+/// `omcfg_0` (`[25:16]=gpon0_omci_minps`, `[13:0]=gpon0_omci_maxps`).
+pub const REG_URSM_OMCI_CFG_LEN: u32 = 0x0004_100a;
+
+/// Ethernet frame length bounds (`min=64, max=9600`).
+pub const URSM_ETH_CFG_LEN_DEFAULT: u32 = (64 << 16) | 9600;
+/// OMCI frame length bounds (`min=14, max=1980`).
+pub const URSM_OMCI_CFG_LEN_DEFAULT: u32 = (14 << 16) | 1980;
+/// GEM idle frame FIFO watermarks (`up=192, down=128`).
+pub const DTX_IDLE_LEVEL_DEFAULT: u32 = (192 << 16) | 128;
+/// BCDR pre-reset timing (`pol=1, width=4, wait=0`).
+pub const URX_NBCDR_DEFAULT: u32 = (1 << 16) | (4 << 8);
 
 /// `rsm_des_0` (`< 0x800`) and `rsm_des_1` (`>= 0x800`) bases in `ursm_ind_cmd`.
 pub const URSM_RSM_DES_0_MEM_ID: u16 = 0;
@@ -210,39 +238,39 @@ pub const GPON_SERDES_8221_NATIVE_OVERRIDES: &[(u32, u32)] = &[
 ];
 
 /// GPON `Upstream_Overhead` (`0x01`) and `Extended_Burst_Length` (`0x14`) defaults.
-/// `T3_RANGED = 0x20` (32 bytes, tuned for the AV5 `0xFFFF` profile; the
-/// standard GPON default is `0x11`) replaces the 11-byte short preamble which
-/// caused ~1,800–1,960 BIP/s (`0x030270`).
 pub const GPON_UPSTREAM_OVERHEAD_PAYLOAD: [u8; 10] =
     [0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x20, 0x00, 0x00];
 pub const GPON_EXT_BURST_PRE_RANGING: u8 = 119;
-pub const GPON_EXT_BURST_POST_RANGING: u8 = 0x20;
+pub const GPON_EXT_BURST_POST_RANGING: u8 = 0x11;
+/// Legacy ranged preamble length (`0x20` = 32 bytes).
+pub const GPON_EXT_BURST_POST_RANGING_AV5_LEGACY: u8 = 0x20;
 
-/// GPON URX parameters for the `0x201d / 8221` profile.
-/// `rxcfg` sets `dyinggasp_hardware[8]=1`, `rx_bit_order_cfg[7]=1`,
-/// `hecrtl_filt_cfg[6:5]=3`, `desen[3]=1`, `hechen[2]=1`, `pon_width[1]=1`.
+/// GPON `urx_alarmcfg` (`loamithr=3, lofithr=4, losthr=4`, bits `[11:0]`).
+pub const URX_ALARMCFG_MASK: u32 = 0x0000_0fff;
+pub const URX_ALARMCFG_DEFAULT: u32 = 0x0000_0344;
+/// `urx_pon_power.pon_power_pol` (`bit30=1`).
+pub const URX_PON_POWER_POL_BIT: u32 = 1 << 30;
+/// Writable GPON fields in `urx_rxcfg` (`[8]`, `[7]`, `[3:0]`).
+pub const URX_RXCFG_GPON_MASK: u32 = (1 << 8) | (1 << 7) | 0x0f;
+/// GPON `urx_rxcfg` for `chip_rev != 0` (`dyinggasp=1, desen=1, hechen=1`).
+pub const URX_RXCFG_GPON_NONZERO: u32 = 0x0000_010c;
+/// GPON `urx_rxcfg` for `chip_rev == 0` (`dyinggasp=0, desen=1, hechen=0`).
+pub const URX_RXCFG_GPON_REV0: u32 = 0x0000_0008;
+/// Legacy `0x201d / 8221` diagnostic `urx_rxcfg` value.
 pub const URX_RXCFG_DEFAULT: u32 = 0x0000_01ee;
-/// Paired setting for the `0xFFFF` revision:
-/// `dyinggasp_hardware[8]=1`, `rx_bit_order_cfg[7]=0`, `hecrtl_filt_cfg[6:5]=3`,
-/// `desen[3]=1`, `hechen[2]=1`, `pon_width[1]=0`. (Reset `hecrtl_filt_cfg[6:5]=0`
-/// yields `0x010c`.) MUST be paired with `REG_GREG_XGPON_SEL`
-/// `GREG_XGPON_SEL_BIT_ORDER_EN` (`1 << 8 = 1`).
+/// Legacy `0xFFFF` `urx_rxcfg` value.
 pub const URX_RXCFG_FFFF: u32 = 0x0000_016c;
 pub const URX_DEL_CFG0_1ERR: u32 = 0x2fab_5983;
 pub const URX_WIN_CFG_8221: u32 = 0x301d_211d;
-/// Standard `0xFFFF` RX window configuration is `0x0004_1f1b`
-/// (`delwin_sym=0x00`, `onethr_waitwin_sym=0x04`, `delwin=0x1f`, `waitwin=0x1b`).
-///
-/// The value below (`0x001d_211b`) combines `onethr=29 / delwin=33` with
-/// `delwin_sym=0 / waitwin=27` for the legacy AV5 profile.
+/// Standard `0xFFFF` RX window configuration (`0x0004_1f1b`).
+pub const URX_WIN_CFG_STANDARD_FFFF: u32 = 0x0004_1f1b;
+/// Legacy `0xFFFF` RX window configuration (`0x001d_211b`).
 pub const URX_WIN_CFG_FFFF: u32 = 0x001d_211b;
-/// `bcdr_pol=1, bcdr_wid=4, r_rst_opt_start=1, r_rst_opt_sd=1,`
-/// `bcdr_pretm=0x2e (46), opt_pol=1, opt_wid=3, ed_sel=0, opt_sd_pol=1, opt_pretm=0x39 (57)`.
+/// Rev0 / 8221 PON reset timing (`0xa62e_9939`).
 pub const URX_PONRST_8221: u32 = 0xa62e_9939;
-/// `0xFFFF` revision PON reset configuration (default is `0xa62c_9937`).
-/// Paired with `URX_RXCFG_FFFF`, `GREG_XGPON_SEL_BIT_ORDER_EN`, and `T3_RANGED=0x20`,
-/// `0xa630_9937` (`bcdr_pretm=0x30, opt_pretm=0x37`) passed 10 s zero-error checks;
-/// re-measure if `URX_WIN_CFG_FFFF` is switched to `0x0004_1f1b`.
+/// Standard `0xFFFF` PON reset timing (`0xa62c_9937`).
+pub const URX_PONRST_STANDARD_FFFF: u32 = 0xa62c_9937;
+/// Legacy `0xFFFF` PON reset timing (`0xa630_9937`).
 pub const URX_PONRST_FFFF: u32 = 0xa630_9937;
 /// Hunt time configuration for the `0xFFFF` revision (`63, 1, 0x80`).
 pub const URX_HUNT_TIME_FFFF: u32 = (63 << 9) | (1 << 8) | 0x80;
@@ -258,8 +286,12 @@ pub const URX_PON_201_SN_DUAL_ALLOCID_MASK: u32 = 0x3fff;
 pub const URX_PON_201_SN_DUAL_ALLOCID_VAL: u32 = 0x07ff;
 /// `xgpon_sel.bit_order_en[8]=1`.
 pub const GREG_XGPON_SEL_BIT_ORDER_EN: u32 = 1 << 8;
+/// Initial `xgpon_sel` value for `chip_rev == 0 || 0x201d`.
+pub const GREG_XGPON_SEL_8221_INIT: u32 = 0x0000_0f54;
 /// Default DTX descriptor-in FIFO almost-full gap.
 pub const DESP_IN_AFULL_GAP_DEFAULT: u32 = 21;
+/// Native 1.244G upstream SerDes rate word (`0x06004c`).
+pub const GPON_SERDES_NATIVE_RATE_WORD: u32 = 0x6200_2200;
 
 /// ITU-T G.984.3 downstream PLOAM message IDs.
 pub const PLOAM_MSG_UPSTREAM_OVERHEAD: u8 = 0x01;

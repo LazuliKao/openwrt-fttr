@@ -42,9 +42,8 @@ impl PlatformBackend for ZteZx279201 {
     }
 
     fn hardware_identity(&self) -> crate::platform::backend::PlatformHardwareIdentity {
-        let board = Board::detect().ok();
         crate::platform::backend::PlatformHardwareIdentity {
-            board_name: board.map(|board| board.name().into()),
+            board_name: Board::detect_board_name(),
             olt_hardware_type: Some("zx279201".into()),
             olt_hardware_label: Some("ZTE ZX279201 GPON mini-OLT".into()),
             is_asic: Some(true),

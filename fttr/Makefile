@@ -51,10 +51,10 @@ define Package/openwrt-fttr/config
       if TARGET_rtl9617c
 
     default FTTR_PLATFORM_ZTE_ZX279201 \
-      if TARGET_DEVICE_zx279133_DEVICE_zte_g7615av5 || TARGET_DEVICE_zx279133_DEVICE_zte_g7615v2 || TARGET_DEVICE_zx279133_DEVICE_zte_g7715v5
+      if TARGET_zx279133
 
     default FTTR_PLATFORM_ZTE_ZX279201_ZWRT \
-      if (TARGET_zte_zx279133_DEVICE_zte_g7615av5 || TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615av5) && !TARGET_zx279133
+      if TARGET_zte_zx279133 && !TARGET_zx279133
 
   config FTTR_PLATFORM_H3C_HM2004_DU
     bool "H3C HM2004-DU platform backend"

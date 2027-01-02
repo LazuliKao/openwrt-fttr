@@ -214,10 +214,10 @@ fn run_bwmap_rw_test(dev: &zx279201::Zx279201) {
 }
 
 #[cfg(feature = "zx279201-bench")]
-fn require_av5_probe(option: &str) {
+fn require_zx201_probe(option: &str) {
     use fttr_core::platform::zx279201::Board;
-    if !matches!(Board::detect(), Ok(Board::G7615Av5)) {
-        eprintln!("{option}: this diagnostic write sequence requires a G7615AV5");
+    if Board::detect().is_err() {
+        eprintln!("{option}: this diagnostic write sequence requires a ZX279201 board");
         process::exit(2);
     }
 }
@@ -376,7 +376,7 @@ fn run_bench(args: &[String]) {
             println!("Usage: {} (standalone, isolated PON only)", gem_arp::USAGE);
             return;
         }
-        require_av5_probe("--gem-arp");
+        require_zx201_probe("--gem-arp");
         let result = gem_arp::Probe::open(&args[1..]).and_then(|arp| {
             run_bringup(
                 arp.rx.device(),
@@ -444,7 +444,7 @@ fn run_bench(args: &[String]) {
                 | "--bringup"
                 | "--sn-listen"
         ) {
-            require_av5_probe(&args[i]);
+            require_zx201_probe(&args[i]);
             if let Err(e) = dev.claim() {
                 eprintln!("claim {} failed: {e}", zx279201::DEVICE_PATH);
                 process::exit(1);

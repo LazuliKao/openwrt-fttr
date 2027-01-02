@@ -11,8 +11,8 @@ use super::rx::ZwrtRxDispatcher;
 use crate::{
     platform::zte_zx279201::{
         driver::PonHardware,
-        fpp::{self, FppRegIo},
-        profile::{self, LinkProfile, PonMode, Rx, Serdes},
+        fpp::{self, DtxTxCfg, FppRegIo, SavedGponMacCore},
+        profile::{self, LinkProfile, PonMode},
         ONU_COUNT,
     },
     pon_engine::omci::session::OmciTransport,
@@ -37,23 +37,11 @@ const LASER_LEASE_RENEW_MARGIN: Duration = Duration::from_secs(5);
 const TPID_REGISTERS: [u32; 4] = [0x050002, 0x050003, 0x050005, 0x050006];
 
 fn admit_link_profile(board: Board, chip_id: u32) -> io::Result<&'static LinkProfile> {
-    let profile = profile::resolve(board, chip_id, PonMode::Gpon)?;
-    // Qualify additional receiver/SerDes pairs independently before opening
-    // them in the ZWRT runtime. The register snapshot is scoped to this pair.
-    if (profile.rx, profile.serdes) != (Rx::Av5Ffff, Serdes::FfffNative) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("ZWRT has no qualified startup path for {}", profile.name),
-        ));
-    }
-    Ok(profile)
+    profile::resolve(board, chip_id, PonMode::Gpon)
 }
 
 fn verify_native_rate(rate: u32) -> io::Result<()> {
-    let compatible = fpp::GPON_SERDES_FFFF_PROFILE
-        .iter()
-        .any(|&(addr, value)| addr == REG_PON_SERDES_RATE && value == rate);
-    if !compatible {
+    if rate != fpp::GPON_SERDES_NATIVE_RATE_WORD {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("ZWRT kernel selected an unqualified SerDes rate word {rate:#010x}"),
@@ -98,174 +86,59 @@ impl FppRegIo for ZwrtDevice {
 
 #[derive(Clone, Copy, Debug)]
 struct ZwrtSavedMac {
-    dtx_tx_cfg: u32,
-    dtx_psync_cfg: u32,
-    giant_frame_en: u32,
-    rogue_cfg0: u32,
-    xgpon_sel: u32,
+    core: SavedGponMacCore,
     tpid: [u32; TPID_REGISTERS.len()],
-    urx_trdis: u32,
-    urx_rxcfg: u32,
-    urx_del_cfg0: u32,
-    urx_win_cfg: u32,
-    urx_ponrst: u32,
-    urx_hunt_time: u32,
-    desp_in_fifo_gap: u32,
-    mopc_en: u32,
-    dba_ploam_ctrl: u32,
-    dba_tmctrl: u32,
-    dba_state: fpp::DbaMapState,
-    tcont_sn: u32,
-    rsmcon: u32,
-    dba_cpu_ctrl: u32,
 }
 
 impl ZwrtSavedMac {
-    fn capture(dev: &impl FppRegIo) -> io::Result<Self> {
+    fn capture(dev: &impl FppRegIo, profile: &LinkProfile) -> io::Result<Self> {
         let mut tpid = [0; TPID_REGISTERS.len()];
         for (value, reg) in tpid.iter_mut().zip(TPID_REGISTERS) {
             *value = dev.reg_read(reg)?;
         }
         Ok(Self {
-            dtx_tx_cfg: dev.reg_read(fpp::REG_DTX_TX_CFG)?,
-            dtx_psync_cfg: dev.reg_read(fpp::REG_DTX_PSYNC_CFG)?,
-            giant_frame_en: dev.reg_read(fpp::REG_GIANT_FRAME_EN)?,
-            rogue_cfg0: dev.reg_read(fpp::REG_ROGUE_CFG0)?,
-            xgpon_sel: dev.reg_read(fpp::REG_GREG_XGPON_SEL)?,
+            core: SavedGponMacCore::capture(dev, profile.revision)?,
             tpid,
-            urx_trdis: dev.reg_read(fpp::REG_URX_TRDIS)?,
-            urx_rxcfg: dev.reg_read(fpp::REG_URX_RXCFG)?,
-            urx_del_cfg0: dev.reg_read(fpp::REG_URX_DEL_CFG0)?,
-            urx_win_cfg: dev.reg_read(fpp::REG_URX_WIN_CFG)?,
-            urx_ponrst: dev.reg_read(fpp::REG_URX_PONRST)?,
-            urx_hunt_time: dev.reg_read(fpp::REG_URX_HUNT_TIME)?,
-            desp_in_fifo_gap: dev.reg_read(fpp::REG_DESP_IN_FIFO_GAP)?,
-            mopc_en: dev.reg_read(fpp::REG_MOPC_EN)?,
-            dba_ploam_ctrl: dev.reg_read(fpp::REG_DBA_PLOAM_CTRL)?,
-            dba_tmctrl: dev.reg_read(fpp::REG_DBA_TMCTRL)?,
-            dba_state: fpp::dba_map_state(dev)?,
-            tcont_sn: fpp::urx_ind_read(dev, fpp::URX_TCONT_MEM_ID, fpp::GPON_ALLOC_ID_SN.into())?,
-            rsmcon: dev.reg_read(fpp::REG_RSMCON_0_G_FPP)?,
-            dba_cpu_ctrl: dev.reg_read(fpp::REG_DBA_CPU_CTRL)?,
         })
     }
 
     fn restore_checked(&self, dev: &impl FppRegIo) -> io::Result<()> {
         let mut errors = Vec::new();
-        let mut step = |label: &str, result: io::Result<()>| {
+        fn record(errors: &mut Vec<String>, label: &str, result: io::Result<()>) {
             if let Err(error) = result {
                 errors.push(format!("{label}: {error}"));
             }
-        };
+        }
         // The caller parks TX and verifies its lease before restoring.
-        step("dba_cbae_off", fpp::dba_set_cbae(dev, false));
-        step("dba_cpu_ctrl", dev.reg_write(fpp::REG_DBA_CPU_CTRL, 0));
-        step(
-            "dba_cycmapa",
-            dev.reg_write(
-                fpp::REG_DBA_CYCMAPA_G,
-                self.dba_state.cycle_a & fpp::DBA_CYCMAP_CYCCON_MASK,
-            ),
-        );
-        step(
-            "dba_cycmapb",
-            dev.reg_write(
-                fpp::REG_DBA_CYCMAPB_G,
-                self.dba_state.cycle_b & fpp::DBA_CYCMAP_CYCCON_MASK,
-            ),
-        );
-        step(
-            "dba_tmctrl",
-            dev.reg_write(fpp::REG_DBA_TMCTRL, self.dba_tmctrl),
-        );
-        step(
-            "dba_ploam_ctrl",
-            dev.reg_write(fpp::REG_DBA_PLOAM_CTRL, self.dba_ploam_ctrl),
-        );
-        step(
-            "rsmcon_0",
-            dev.reg_write(fpp::REG_RSMCON_0_G_FPP, self.rsmcon),
-        );
-        step("mopc_en", dev.reg_write(fpp::REG_MOPC_EN, self.mopc_en));
-        step(
-            "tcont_sn",
-            fpp::urx_ind_write(
-                dev,
-                fpp::URX_TCONT_MEM_ID,
-                fpp::GPON_ALLOC_ID_SN.into(),
-                self.tcont_sn,
-            ),
-        );
         for onu_id in 0..ONU_COUNT as u8 {
             let alloc_id = fpp::GPON_ALLOC_ID_DATA_BASE + u16::from(onu_id);
-            step(
+            record(
+                &mut errors,
                 "tcont_data",
                 fpp::set_urx_tcont_entry(dev, alloc_id, onu_id, false),
             );
-            step("gem_data", fpp::set_gem_dest(dev, alloc_id, 0));
+            record(&mut errors, "gem_data", fpp::set_gem_dest(dev, alloc_id, 0));
         }
-        step(
-            "urx_trdis",
-            dev.reg_write(fpp::REG_URX_TRDIS, self.urx_trdis),
-        );
-        step(
-            "urx_rxcfg",
-            dev.reg_write(fpp::REG_URX_RXCFG, self.urx_rxcfg),
-        );
-        step(
-            "urx_del_cfg0",
-            dev.reg_write(fpp::REG_URX_DEL_CFG0, self.urx_del_cfg0),
-        );
-        step(
-            "urx_win_cfg",
-            dev.reg_write(fpp::REG_URX_WIN_CFG, self.urx_win_cfg),
-        );
-        step(
-            "urx_ponrst",
-            dev.reg_write(fpp::REG_URX_PONRST, self.urx_ponrst),
-        );
-        step(
-            "urx_hunt_time",
-            dev.reg_write(fpp::REG_URX_HUNT_TIME, self.urx_hunt_time),
-        );
-        step(
-            "desp_in_fifo_gap",
-            dev.reg_write(fpp::REG_DESP_IN_FIFO_GAP, self.desp_in_fifo_gap),
-        );
-        step(
-            "rogue_cfg0",
-            dev.reg_write(fpp::REG_ROGUE_CFG0, self.rogue_cfg0),
-        );
-        step(
-            "giant_frame_en",
-            dev.reg_write(fpp::REG_GIANT_FRAME_EN, self.giant_frame_en),
-        );
-        step(
-            "dtx_psync_cfg",
-            dev.reg_write(fpp::REG_DTX_PSYNC_CFG, self.dtx_psync_cfg),
-        );
-        step(
-            "xgpon_sel",
-            dev.reg_write(fpp::REG_GREG_XGPON_SEL, self.xgpon_sel),
-        );
+        self.core.restore_into(dev, &mut errors);
         for (reg, value) in TPID_REGISTERS.into_iter().zip(self.tpid) {
-            step("tpid", dev.reg_write(reg, value));
+            record(&mut errors, "tpid", dev.reg_write(reg, value));
         }
-        step(
-            "dba_cpu_ctrl",
-            dev.reg_write(fpp::REG_DBA_CPU_CTRL, self.dba_cpu_ctrl),
-        );
-        step(
+        record(
+            &mut errors,
             "dba_cbac",
             dev.reg_write(
                 fpp::REG_DBA_CBAC,
-                (self.dba_state.cbac & fpp::DBA_CBAC_RW_MASK) & !fpp::DBA_CBAC_SWOVR,
+                (self.core.dba_state.cbac & fpp::DBA_CBAC_RW_MASK) & !fpp::DBA_CBAC_SWOVR,
             ),
         );
         // Never restore a lit laser or implicitly drop the kernel lease.
-        step(
+        record(
+            &mut errors,
             "dtx_tx_cfg",
-            dev.reg_write(fpp::REG_DTX_TX_CFG, (self.dtx_tx_cfg & !0x02) | 0x01),
+            dev.reg_write(
+                fpp::REG_DTX_TX_CFG,
+                DtxTxCfg::disable_tx(self.core.dtx_tx_cfg),
+            ),
         );
         if errors.is_empty() {
             Ok(())
@@ -508,7 +381,7 @@ fn park_dtx(dev: &impl FppRegIo) -> io::Result<()> {
             "ZWRT DTX TX config read returned all ones",
         ));
     }
-    dev.reg_write(fpp::REG_DTX_TX_CFG, (dtx & !0x02) | 1)
+    dev.reg_write(fpp::REG_DTX_TX_CFG, DtxTxCfg::disable_tx(dtx))
 }
 
 fn check_powered_startup(dev: &impl FppRegIo, was_on: bool) -> io::Result<()> {
@@ -562,27 +435,20 @@ fn apply_zwrt_init(
     host_mac: [u8; 6],
     saved: &ZwrtSavedMac,
 ) -> io::Result<()> {
-    dev.reg_write(fpp::REG_DTX_TX_CFG, (saved.dtx_tx_cfg & !0x02) | 0x01)?;
-    dev.reg_write(fpp::REG_GIANT_FRAME_EN, 1)?;
-    dev.reg_write(fpp::REG_DTX_PSYNC_CFG, fpp::GPON_PSYNC_VALUE)?;
-    apply_tpid_bridge(dev, host_mac, saved.tpid)?;
-    dev.reg_write(fpp::REG_ROGUE_CFG0, 0)?;
-    fpp::configure_gpon_receiver(
-        dev,
-        saved.xgpon_sel,
-        dev.reg_read(fpp::REG_URX_PON_201)?,
-        profile,
+    dev.reg_write(
+        fpp::REG_DTX_TX_CFG,
+        DtxTxCfg::disable_tx(saved.core.dtx_tx_cfg),
     )?;
-
+    apply_tpid_bridge(dev, host_mac, saved.tpid)?;
     for onu_id in 0..ONU_COUNT as u8 {
         let alloc_id = fpp::GPON_ALLOC_ID_DATA_BASE + u16::from(onu_id);
         fpp::set_urx_tcont_entry(dev, alloc_id, onu_id, false)?;
         fpp::set_gem_dest(dev, alloc_id, fpp::URSM_DEST_DROP)?;
     }
-
-    fpp::init_gpon_scheduler(dev, saved.desp_in_fifo_gap)?;
+    fpp::configure_gpon_mac_core(dev, &saved.core, profile)?;
     dev.reg_write(fpp::REG_DBA_CPU_CTRL, 0)?;
-    dev.reg_write(fpp::REG_DTX_TX_CFG, (saved.dtx_tx_cfg & !0x02) | 0x01)
+    let dtx = dev.reg_read(fpp::REG_DTX_TX_CFG)?;
+    dev.reg_write(fpp::REG_DTX_TX_CFG, DtxTxCfg::disable_tx(dtx))
 }
 
 impl ZwrtHardware {
@@ -755,7 +621,7 @@ impl PonHardware for ZwrtHardware {
             ));
         }
         let HardwareInner { device, saved, .. } = &mut *inner;
-        let snapshot = saved.insert(ZwrtSavedMac::capture(device)?);
+        let snapshot = saved.insert(ZwrtSavedMac::capture(device, profile)?);
         apply_zwrt_init(device, profile, self.rx.host_mac(), snapshot)?;
         self.verify_chip(&inner)?;
         let link = inner.device.reg_read(REG_INNER_LINK)?;
@@ -802,7 +668,7 @@ impl PonHardware for ZwrtHardware {
             let dtx = inner.device.reg_read(fpp::REG_DTX_TX_CFG)?;
             inner
                 .device
-                .reg_write(fpp::REG_DTX_TX_CFG, (dtx | 0x36) & !0x09)?;
+                .reg_write(fpp::REG_DTX_TX_CFG, DtxTxCfg::enable_tx(dtx))?;
             self.verify_chip(&inner)?;
             let tx_dis_after = inner.device.reg_read(REG_MINIOLT_TX_DIS)?;
             let dtx_after = inner.device.reg_read(fpp::REG_DTX_TX_CFG)?;
@@ -1017,16 +883,23 @@ mod tests {
     }
 
     #[test]
-    fn admission_reuses_the_native_profile_and_rejects_unqualified_pairs() {
-        let board = Board::G7615Av5;
-        let chip = 0xffff_ffff;
-        let admitted = admit_link_profile(board, chip).unwrap();
-        assert!(std::ptr::eq(
-            admitted,
-            profile::resolve(board, chip, PonMode::Gpon).unwrap()
-        ));
-        assert!(admit_link_profile(board, 0x201d_0001).is_err());
-        verify_native_rate(0x6200_2200).unwrap();
+    fn admission_reuses_native_profiles_across_boards_and_revisions() {
+        for board in [
+            Board::G7615Av5,
+            Board::G7615V2,
+            Board::G7715V5,
+            Board::G100P17N3,
+            Board::Generic,
+        ] {
+            for chip in [0xffff_ffffu32, 0x201d_0001, 0x0000_0001] {
+                let admitted = admit_link_profile(board, chip).unwrap();
+                assert!(std::ptr::eq(
+                    admitted,
+                    profile::resolve(board, chip, PonMode::Gpon).unwrap()
+                ));
+            }
+        }
+        verify_native_rate(fpp::GPON_SERDES_NATIVE_RATE_WORD).unwrap();
         for invalid in [0, u32::MAX, 0x6000_2200, 0x6200_0000] {
             assert_eq!(
                 verify_native_rate(invalid).unwrap_err().kind(),

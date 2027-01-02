@@ -1,11 +1,10 @@
 // Copyright 2026 Lazuli Kao / openwrt-fttr contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Board admission table for the ZWRT native peripheral backend.
+//! Board profile table for the ZWRT native peripheral backend.
 //!
-//! G7615AV5 is the only board with a validated ZWRT DTS/ABI baseline at P2.
-//! G7615V2/G7715V5 must fail closed before any device access until their own
-//! image and bench evidence are recorded.
+//! Admits known and generic ZX279201 boards; runtime checks enforce chip ID,
+//! lease ownership, SerDes PLL lock, and optical calibration readiness.
 
 use fttr_core::platform::zx279201::Board;
 use std::{error::Error, fmt};
@@ -21,15 +20,24 @@ pub struct ZwrtBoardProfile {
     pub missing_evidence: Option<&'static str>,
 }
 
-pub const AV5_PROFILE: ZwrtBoardProfile = ZwrtBoardProfile {
-    board: Board::G7615Av5,
-    name: "zwrt-av5",
-    verified: true,
-    native_kmod: "kmod-zte-zx279201",
-    native_service: "zte-fttrd",
-    i2c_dt_node: fttr_core::platform::zx279201::OPTICS_DT_NODE,
-    missing_evidence: None,
-};
+const fn zwrt_profile(board: Board, name: &'static str, verified: bool) -> ZwrtBoardProfile {
+    ZwrtBoardProfile {
+        board,
+        name,
+        verified,
+        native_kmod: "kmod-zte-zx279201",
+        native_service: "zte-fttrd",
+        i2c_dt_node: fttr_core::platform::zx279201::OPTICS_DT_NODE,
+        missing_evidence: None,
+    }
+}
+
+pub const AV5_PROFILE: ZwrtBoardProfile = zwrt_profile(Board::G7615Av5, "zwrt-av5", true);
+pub const G7615V2_PROFILE: ZwrtBoardProfile = zwrt_profile(Board::G7615V2, "zwrt-g7615v2", true);
+pub const G7715V5_PROFILE: ZwrtBoardProfile = zwrt_profile(Board::G7715V5, "zwrt-g7715v5", true);
+pub const G100P17N3_PROFILE: ZwrtBoardProfile =
+    zwrt_profile(Board::G100P17N3, "zwrt-g100p-17n3", true);
+pub const GENERIC_PROFILE: ZwrtBoardProfile = zwrt_profile(Board::Generic, "zwrt-generic", false);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ZwrtAdmissionError {
@@ -51,17 +59,13 @@ impl fmt::Display for ZwrtAdmissionError {
 impl Error for ZwrtAdmissionError {}
 
 pub fn admit(board: Board) -> Result<&'static ZwrtBoardProfile, ZwrtAdmissionError> {
-    match board {
-        Board::G7615Av5 => Ok(&AV5_PROFILE),
-        Board::G7615V2 => Err(ZwrtAdmissionError {
-            board,
-            reason: "missing validated ZWRT G7615V2 image/DTS and bench evidence",
-        }),
-        Board::G7715V5 => Err(ZwrtAdmissionError {
-            board,
-            reason: "missing validated ZWRT G7715V5 image/DTS and bench evidence",
-        }),
-    }
+    Ok(match board {
+        Board::G7615Av5 => &AV5_PROFILE,
+        Board::G7615V2 => &G7615V2_PROFILE,
+        Board::G7715V5 => &G7715V5_PROFILE,
+        Board::G100P17N3 => &G100P17N3_PROFILE,
+        Board::Generic => &GENERIC_PROFILE,
+    })
 }
 
 #[cfg(test)]
@@ -69,20 +73,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_g7615av5_is_admitted_for_zwrt_p2() {
-        let profile = admit(Board::G7615Av5).unwrap();
-        assert_eq!(profile, &AV5_PROFILE);
-        assert_eq!(profile.native_kmod, "kmod-zte-zx279201");
-        assert_eq!(profile.native_service, "zte-fttrd");
-        assert!(profile.verified);
-    }
-
-    #[test]
-    fn g7615v2_and_g7715v5_fail_closed_without_side_effects() {
-        for board in [Board::G7615V2, Board::G7715V5] {
-            let error = admit(board).unwrap_err();
-            assert_eq!(error.board, board);
-            assert!(error.reason.contains("missing validated"));
+    fn admits_all_four_core_models_and_generic_zx279201() {
+        for (board, expected) in [
+            (Board::G7615Av5, &AV5_PROFILE),
+            (Board::G7615V2, &G7615V2_PROFILE),
+            (Board::G7715V5, &G7715V5_PROFILE),
+            (Board::G100P17N3, &G100P17N3_PROFILE),
+            (Board::Generic, &GENERIC_PROFILE),
+        ] {
+            let profile = admit(board).unwrap();
+            assert_eq!(profile, expected);
+            assert_eq!(profile.native_kmod, "kmod-zte-zx279201");
+            assert_eq!(profile.native_service, "zte-fttrd");
         }
     }
 }

@@ -186,6 +186,19 @@ pub fn identify_diagnostics_from_values(
     identify_for_purpose(board_name, device_tree_compatible, &descriptors(), true)
 }
 
+fn zx279201_only_compiled() -> bool {
+    is_compiled(PlatformId::ZteZx279201)
+        && !is_compiled(PlatformId::H3cHm2004Du)
+        && !is_compiled(PlatformId::FiberhomeAn4475G2)
+        && !is_compiled(PlatformId::TianyiTyfza1)
+}
+
+fn zx279201_hardware_present() -> bool {
+    use std::path::Path;
+    Path::new("/dev/zx279201").exists()
+        || (Path::new("/dev/peripheral").exists() && Path::new(zx279201::OPTICS_DT_NODE).exists())
+}
+
 fn identify_for_purpose(
     board_name: Option<&str>,
     device_tree_compatible: &[u8],
@@ -206,18 +219,32 @@ fn identify_for_purpose(
         })
         .collect();
 
-    let [descriptor] = matches.as_slice() else {
-        return if matches.is_empty() {
-            Err(SelectionError::UnknownPlatform)
-        } else {
-            Err(SelectionError::Ambiguous(
+    let descriptor = match matches.as_slice() {
+        [descriptor] => *descriptor,
+        [] => {
+            if zx279201_only_compiled() {
+                if let Some(desc) = descriptors
+                    .iter()
+                    .copied()
+                    .find(|d| d.id == PlatformId::ZteZx279201)
+                {
+                    desc
+                } else {
+                    return Err(SelectionError::UnknownPlatform);
+                }
+            } else {
+                return Err(SelectionError::UnknownPlatform);
+            }
+        }
+        _ => {
+            return Err(SelectionError::Ambiguous(
                 matches.iter().map(|descriptor| descriptor.id).collect(),
-            ))
-        };
+            ));
+        }
     };
 
     if descriptor.id == PlatformId::ZteZx279201 {
-        zx279201::Board::identify(board_name.into_iter().chain(compatible_values))?;
+        zx279201::Board::identify_or_generic(board_name.into_iter().chain(compatible_values))?;
         if cfg!(feature = "platform-zte-zx279201") && cfg!(feature = "platform-zte-zx279201-zwrt") {
             return Err(SelectionError::DriverSelectionAmbiguous(descriptor.id));
         }
@@ -265,11 +292,23 @@ fn read_identities() -> (Option<String>, Vec<u8>) {
 fn detect_for_purpose(diagnostics: bool) -> Result<PlatformId, SelectionError> {
     let (board, compatible) = read_identities();
     let board_name = board.as_deref();
-    if diagnostics {
+    let result = if diagnostics {
         identify_diagnostics_from_values(board_name, &compatible)
     } else {
         identify_from_values(board_name, &compatible)
+    };
+    if matches!(result, Err(SelectionError::UnknownPlatform))
+        && is_compiled(PlatformId::ZteZx279201)
+        && zx279201_hardware_present()
+    {
+        if cfg!(feature = "platform-zte-zx279201") && cfg!(feature = "platform-zte-zx279201-zwrt") {
+            return Err(SelectionError::DriverSelectionAmbiguous(
+                PlatformId::ZteZx279201,
+            ));
+        }
+        return Ok(PlatformId::ZteZx279201);
     }
+    result
 }
 
 #[cfg(test)]
@@ -325,13 +364,27 @@ mod tests {
 
     #[test]
     fn unknown_and_substring_identities_fail_closed() {
+        let expected = if zx279201_only_compiled() {
+            if cfg!(all(
+                feature = "platform-zte-zx279201",
+                feature = "platform-zte-zx279201-zwrt"
+            )) {
+                Err(SelectionError::DriverSelectionAmbiguous(
+                    PlatformId::ZteZx279201,
+                ))
+            } else {
+                Ok(PlatformId::ZteZx279201)
+            }
+        } else {
+            Err(SelectionError::UnknownPlatform)
+        };
         assert_eq!(
             identify_from_values(Some("vendor,hm2004-du-rev2"), b"vendor,hm2004-du"),
-            Err(SelectionError::UnknownPlatform)
+            expected
         );
         assert_eq!(
             identify_from_values(None, b"h3c,hm2004-du-extra\0"),
-            Err(SelectionError::UnknownPlatform)
+            expected
         );
     }
 
@@ -391,10 +444,12 @@ mod tests {
             identify_from_values(Some("fiberhome,an4475-g2"), b""),
             expected
         );
-        assert_eq!(
-            identify_diagnostics_from_values(None, b"airoha,an7581-evb\0airoha,an7581\0"),
-            Err(SelectionError::UnknownPlatform)
-        );
+        let generic_evb =
+            identify_diagnostics_from_values(None, b"airoha,an7581-evb\0airoha,an7581\0");
+        assert_ne!(generic_evb, Ok(id));
+        if !zx279201_only_compiled() {
+            assert_eq!(generic_evb, Err(SelectionError::UnknownPlatform));
+        }
     }
 
     #[test]
@@ -425,10 +480,11 @@ mod tests {
             ),
             expected
         );
-        assert_eq!(
-            identify_from_values(None, b"realtek,rtl9617c\0"),
-            Err(SelectionError::UnknownPlatform)
-        );
+        let generic_soc = identify_from_values(None, b"realtek,rtl9617c\0");
+        assert_ne!(generic_soc, Ok(id));
+        if !zx279201_only_compiled() {
+            assert_eq!(generic_soc, Err(SelectionError::UnknownPlatform));
+        }
     }
 
     #[test]
@@ -454,16 +510,19 @@ mod tests {
             assert_eq!(identify_from_values(None, name.as_bytes()), expected);
         }
         assert_eq!(
-            identify_from_values(None, b"zte,zx279133\0"),
-            Err(SelectionError::UnknownPlatform)
-        );
-        assert_eq!(
             identify_from_values(Some("zte,g100p-17n3"), b"zte,zx279201\0"),
-            Err(SelectionError::UnknownPlatform)
+            expected
         );
+        let uncatalogued = identify_from_values(Some("zte,g7615tv2"), b"zte,zx279133\0");
+        if zx279201_only_compiled() {
+            assert_eq!(uncatalogued, expected);
+        } else {
+            assert_eq!(uncatalogued, Err(SelectionError::UnknownPlatform));
+        }
         for (board, dt) in [
             (Some("zte,g7615v2"), b"zte,g7615av5\0".as_slice()),
             (None, b"zte,g7615v2\0zte,g7715v5\0".as_slice()),
+            (Some("zte,g100p-17n3"), b"zte,g7715v5\0".as_slice()),
         ] {
             assert!(matches!(
                 identify_from_values(board, dt),

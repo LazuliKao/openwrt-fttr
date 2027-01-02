@@ -1,9 +1,9 @@
 // Copyright 2026 Lazuli Kao / openwrt-fttr contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! GPON MAC lifecycle (save/restore/init/laser), DTX probe, and OMCI CPU-packet codec.
+//! GPON MAC lifecycle (shared save/restore/init/laser), DTX probe, and OMCI CPU-packet codec.
 
-use super::super::profile::{self, LinkProfile, PonMode, Rx};
+use super::super::profile::{self, ChipRevision, LinkProfile, PonMode};
 use super::FppRegIo;
 use super::{
     bus::{
@@ -17,15 +17,23 @@ use super::{
 use fttr_core::platform::zx279201::{Board, TPID_OMCI};
 use std::{io, thread, time::Duration};
 
-/// Saved GPON MAC register state for clean laser-off teardown.
+/// Shared GPON MAC register snapshot captured before initialization and restored
+/// fail-closed on teardown by both UAPI and ZWRT backends.
 #[derive(Clone, Copy, Debug)]
-pub struct SavedGponMacState {
+pub struct SavedGponMacCore {
     pub dtx_tx_cfg: u32,
+    pub dtx_psync_cfg: u32,
+    pub dtx_idle_level: u32,
+    pub rsm_eth_cfg_len: u32,
     pub rsmcon_0: u32,
+    pub rsm_omci_cfg_len: u32,
     pub mopc_en: u32,
     pub rxcfg: u32,
     pub trdis: u32,
-    pub standard_rx: Option<StandardRxState>,
+    pub alarmcfg: u32,
+    pub ploam_crc_filter: u32,
+    pub pon_power_polarity: u32,
+    pub nbcdr: u32,
     pub del_cfg0: u32,
     pub del_cfg1: u32,
     pub hunt_time: u32,
@@ -37,32 +45,38 @@ pub struct SavedGponMacState {
     pub urx_bcdr_setcfg: u32,
     pub desp_in_fifo_gap: u32,
     pub rogue_cfg0: u32,
-    pub opt_ctrl_cfg: u32,
     pub giant_frame_en: u32,
     pub dba_ploam_ctrl: u32,
     pub dba_tmctrl: u32,
-    pub opt_tx_dis: u32,
+    pub dba_plo_byte_g: u32,
+    pub dba_plo_byte_g2: u32,
+    pub dba_sym_gpon_cfg: u32,
+    pub dba_cpu_ctrl: u32,
     pub dba_state: DbaMapState,
     pub xgpon_sel: u32,
     pub tcont_fe: u32,
+    pub is_8221_family: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct StandardRxState {
-    alarm: u32,
-    crc_filter: u32,
-    pon_power_polarity: u32,
-}
-
-impl SavedGponMacState {
-    pub fn capture(dev: &impl FppRegIo) -> io::Result<Self> {
+impl SavedGponMacCore {
+    pub(in crate::platform::zte_zx279201) fn capture(
+        dev: &impl FppRegIo,
+        revision: ChipRevision,
+    ) -> io::Result<Self> {
         Ok(Self {
             dtx_tx_cfg: dev.reg_read(REG_DTX_TX_CFG)?,
+            dtx_psync_cfg: dev.reg_read(REG_DTX_PSYNC_CFG)?,
+            dtx_idle_level: dev.reg_read(REG_DTX_IDLE_LEVEL)?,
+            rsm_eth_cfg_len: dev.reg_read(REG_URSM_ETH_CFG_LEN)?,
             rsmcon_0: dev.reg_read(REG_RSMCON_0_G_FPP)?,
+            rsm_omci_cfg_len: dev.reg_read(REG_URSM_OMCI_CFG_LEN)?,
             mopc_en: dev.reg_read(REG_MOPC_EN)?,
             rxcfg: dev.reg_read(REG_URX_RXCFG)?,
             trdis: dev.reg_read(REG_URX_TRDIS)?,
-            standard_rx: None,
+            alarmcfg: dev.reg_read(REG_URX_ALARMCFG)?,
+            ploam_crc_filter: dev.reg_read(REG_URX_PLOAM_CRC_FILTER)?,
+            pon_power_polarity: dev.reg_read(REG_URX_PON_POWER)? & URX_PON_POWER_POL_BIT,
+            nbcdr: dev.reg_read(REG_URX_NBCDR)?,
             del_cfg0: dev.reg_read(REG_URX_DEL_CFG0)?,
             del_cfg1: dev.reg_read(REG_URX_DEL_CFG1)?,
             hunt_time: dev.reg_read(REG_URX_HUNT_TIME)?,
@@ -74,44 +88,60 @@ impl SavedGponMacState {
             urx_bcdr_setcfg: dev.reg_read(REG_URX_BCDR_SETCFG)?,
             desp_in_fifo_gap: dev.reg_read(REG_DESP_IN_FIFO_GAP)?,
             rogue_cfg0: dev.reg_read(REG_ROGUE_CFG0)?,
-            opt_ctrl_cfg: dev.reg_read(REG_OPT_CTRL_CFG)?,
             giant_frame_en: dev.reg_read(REG_GIANT_FRAME_EN)?,
             dba_ploam_ctrl: dev.reg_read(REG_DBA_PLOAM_CTRL)?,
             dba_tmctrl: dev.reg_read(REG_DBA_TMCTRL)?,
-            opt_tx_dis: dev.reg_read(REG_OPT_TX_DIS)?,
+            dba_plo_byte_g: dev.reg_read(REG_DBA_PLO_BYTE_G)?,
+            dba_plo_byte_g2: dev.reg_read(REG_DBA_PLO_BYTE_G2)?,
+            dba_sym_gpon_cfg: dev.reg_read(REG_DBA_SYM_GPON_CFG)?,
+            dba_cpu_ctrl: dev.reg_read(REG_DBA_CPU_CTRL)?,
             dba_state: dba_map_state(dev)?,
             xgpon_sel: dev.reg_read(REG_GREG_XGPON_SEL)?,
             tcont_fe: urx_ind_read(dev, URX_TCONT_MEM_ID, GPON_ALLOC_ID_SN.into())?,
+            is_8221_family: revision.is_8221_family(),
         })
     }
 
-    pub fn restore(&self, dev: &impl FppRegIo) {
-        if let Err(err) = self.restore_checked(dev) {
-            eprintln!("zte-zx279201: register restore reported error: {err}");
+    /// Restore shared GPON MAC registers with DBA halted and DTX forced OFF.
+    ///
+    /// Callers must park any external optical TX gate (e.g. `REG_OPT_TX_DIS`
+    /// or `REG_MINIOLT_TX_DIS`) before invoking this helper.
+    pub fn restore_checked(&self, dev: &impl FppRegIo) -> io::Result<()> {
+        let mut errors = Vec::new();
+        self.restore_into(dev, &mut errors);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")))
         }
     }
 
-    /// Restore saved GPON MAC state with laser forced OFF, returning any errors.
-    pub fn restore_checked(&self, dev: &impl FppRegIo) -> io::Result<()> {
-        let mut errors = Vec::new();
+    pub(in crate::platform::zte_zx279201) fn restore_into(
+        &self,
+        dev: &impl FppRegIo,
+        errors: &mut Vec<String>,
+    ) {
         let mut step = |label: &str, res: io::Result<()>| {
             if let Err(err) = res {
                 errors.push(format!("{label}: {err}"));
             }
         };
+        // Leave CBAE=0 (fail-closed with laser forced OFF) and do not write RO cbardy_g or swovr.
         step("dba_cbae_off", dba_set_cbae(dev, false));
+        step("dba_cpu_ctrl_clear", dev.reg_write(REG_DBA_CPU_CTRL, 0));
         step(
             "dba_cycmapa_g",
-            dev.reg_write(REG_DBA_CYCMAPA_G, self.dba_state.cycle_a),
+            dev.reg_write(
+                REG_DBA_CYCMAPA_G,
+                self.dba_state.cycle_a & DBA_CYCMAP_CYCCON_MASK,
+            ),
         );
         step(
             "dba_cycmapb_g",
-            dev.reg_write(REG_DBA_CYCMAPB_G, self.dba_state.cycle_b),
-        );
-        // Leave CBAE=0 (fail-closed with laser forced OFF) and do not write RO cbardy_g or swovr.
-        step(
-            "opt_tx_dis",
-            dev.reg_write(REG_OPT_TX_DIS, self.opt_tx_dis | 1),
+            dev.reg_write(
+                REG_DBA_CYCMAPB_G,
+                self.dba_state.cycle_b & DBA_CYCMAP_CYCCON_MASK,
+            ),
         );
         step(
             "tcont_fe",
@@ -127,8 +157,22 @@ impl SavedGponMacState {
             "dba_ploam_ctrl",
             dev.reg_write(REG_DBA_PLOAM_CTRL, self.dba_ploam_ctrl),
         );
+        step(
+            "dba_plo_byte_g",
+            dev.reg_write(REG_DBA_PLO_BYTE_G, self.dba_plo_byte_g),
+        );
+        if self.is_8221_family {
+            step(
+                "dba_plo_byte_g2",
+                dev.reg_write(REG_DBA_PLO_BYTE_G2, self.dba_plo_byte_g2),
+            );
+            step(
+                "dba_sym_gpon_cfg",
+                dev.reg_write(REG_DBA_SYM_GPON_CFG, self.dba_sym_gpon_cfg),
+            );
+        }
         step("urx_ponrst", dev.reg_write(REG_URX_PONRST, self.ponrst));
-        if self.standard_rx.is_none() {
+        if self.is_8221_family {
             step(
                 "urx_bcdr_setcfg",
                 dev.reg_write(REG_URX_BCDR_SETCFG, self.urx_bcdr_setcfg),
@@ -149,30 +193,35 @@ impl SavedGponMacState {
                 "urx_del_cfg1",
                 dev.reg_write(REG_URX_DEL_CFG1, self.del_cfg1),
             );
-            step(
-                "opt_ctrl_cfg",
-                dev.reg_write(REG_OPT_CTRL_CFG, self.opt_ctrl_cfg),
-            );
         }
         step("urx_win_cfg", dev.reg_write(REG_URX_WIN_CFG, self.win_cfg));
+        step("urx_nbcdr", dev.reg_write(REG_URX_NBCDR, self.nbcdr));
         step("rogue_cfg0", dev.reg_write(REG_ROGUE_CFG0, self.rogue_cfg0));
         step("urx_rxcfg", dev.reg_write(REG_URX_RXCFG, self.rxcfg));
         step("urx_trdis", dev.reg_write(REG_URX_TRDIS, self.trdis));
-        if let Some(rx) = self.standard_rx {
-            step("urx_alarmcfg", dev.reg_write(REG_URX_ALARMCFG, rx.alarm));
+        step(
+            "urx_alarmcfg",
+            update_reg_bits(dev, REG_URX_ALARMCFG, URX_ALARMCFG_MASK, self.alarmcfg),
+        );
+        step(
+            "urx_crc_filter",
+            update_reg_bits(dev, REG_URX_PLOAM_CRC_FILTER, 1, self.ploam_crc_filter),
+        );
+        step(
+            "urx_pon_power",
+            update_reg_bits(
+                dev,
+                REG_URX_PON_POWER,
+                URX_PON_POWER_POL_BIT,
+                self.pon_power_polarity,
+            ),
+        );
+        if !self.is_8221_family {
             step(
-                "urx_crc_filter",
-                update_reg_bits(dev, REG_URX_PLOAM_CRC_FILTER, 1, rx.crc_filter),
-            );
-            step(
-                "urx_pon_power",
-                update_reg_bits(dev, REG_URX_PON_POWER, 1 << 30, rx.pon_power_polarity),
+                "urx_hunt_time",
+                dev.reg_write(REG_URX_HUNT_TIME, self.hunt_time),
             );
         }
-        step(
-            "urx_hunt_time",
-            dev.reg_write(REG_URX_HUNT_TIME, self.hunt_time),
-        );
         step(
             "urx_del_cfg0",
             dev.reg_write(REG_URX_DEL_CFG0, self.del_cfg0),
@@ -180,6 +229,14 @@ impl SavedGponMacState {
         step(
             "desp_in_fifo_gap",
             dev.reg_write(REG_DESP_IN_FIFO_GAP, self.desp_in_fifo_gap),
+        );
+        step(
+            "dtx_idle_level",
+            dev.reg_write(REG_DTX_IDLE_LEVEL, self.dtx_idle_level),
+        );
+        step(
+            "dtx_psync_cfg",
+            dev.reg_write(REG_DTX_PSYNC_CFG, self.dtx_psync_cfg),
         );
         step(
             "giant_frame_en",
@@ -190,14 +247,62 @@ impl SavedGponMacState {
             dev.reg_write(REG_GREG_XGPON_SEL, self.xgpon_sel),
         );
         step(
+            "rsm_eth_cfg_len",
+            dev.reg_write(REG_URSM_ETH_CFG_LEN, self.rsm_eth_cfg_len),
+        );
+        step(
+            "rsm_omci_cfg_len",
+            dev.reg_write(REG_URSM_OMCI_CFG_LEN, self.rsm_omci_cfg_len),
+        );
+        step(
+            "dba_cpu_ctrl",
+            dev.reg_write(REG_DBA_CPU_CTRL, self.dba_cpu_ctrl),
+        );
+        step(
             "dtx_tx_cfg",
-            dev.reg_write(
-                REG_DTX_TX_CFG,
-                (self.dtx_tx_cfg & !DtxTxCfg::BIT_TXEN) | DtxTxCfg::BIT_PONDIS_SOFT,
-            ),
+            dev.reg_write(REG_DTX_TX_CFG, DtxTxCfg::disable_tx(self.dtx_tx_cfg)),
         );
         step("mopc_en", dev.reg_write(REG_MOPC_EN, self.mopc_en));
         step("rsmcon_0", dev.reg_write(REG_RSMCON_0_G_FPP, self.rsmcon_0));
+    }
+}
+
+/// Saved GPON MAC register state for clean laser-off teardown on the own UAPI backend.
+#[derive(Clone, Copy, Debug)]
+pub struct SavedGponMacState {
+    pub core: SavedGponMacCore,
+    pub opt_tx_dis: u32,
+}
+
+impl SavedGponMacState {
+    pub fn capture(dev: &impl FppRegIo) -> io::Result<Self> {
+        let revision = ChipRevision::from_chip_id(dev.reg_read(REG_CHIP_ID)?);
+        Self::capture_for_revision(dev, revision)
+    }
+
+    pub(in crate::platform::zte_zx279201) fn capture_for_revision(
+        dev: &impl FppRegIo,
+        revision: ChipRevision,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            core: SavedGponMacCore::capture(dev, revision)?,
+            opt_tx_dis: dev.reg_read(REG_OPT_TX_DIS)?,
+        })
+    }
+
+    pub fn restore(&self, dev: &impl FppRegIo) {
+        if let Err(err) = self.restore_checked(dev) {
+            eprintln!("zte-zx279201: register restore reported error: {err}");
+        }
+    }
+
+    /// Restore saved GPON MAC state with laser forced OFF, returning any errors.
+    pub fn restore_checked(&self, dev: &impl FppRegIo) -> io::Result<()> {
+        let mut errors = Vec::new();
+        if let Err(err) = dev.reg_write(REG_OPT_TX_DIS, self.opt_tx_dis | 1) {
+            errors.push(format!("opt_tx_dis: {err}"));
+        }
+        self.core.restore_into(dev, &mut errors);
         if errors.is_empty() {
             Ok(())
         } else {
@@ -212,25 +317,15 @@ pub fn set_laser_enabled(dev: &impl FppRegIo, enabled: bool) -> io::Result<()> {
     let dtx = dev.reg_read(REG_DTX_TX_CFG)?;
     if enabled {
         dev.reg_write(REG_OPT_TX_DIS, tx_dis & !1)?;
-        dev.reg_write(
-            REG_DTX_TX_CFG,
-            (dtx | DtxTxCfg::BIT_ORDER | DtxTxCfg::BIT_SCREN | DtxTxCfg::BIT_TXEN)
-                & !DtxTxCfg::BIT_PONDIS_SOFT,
-        )
+        dev.reg_write(REG_DTX_TX_CFG, DtxTxCfg::enable_tx(dtx))
     } else {
         dev.reg_write(REG_OPT_TX_DIS, tx_dis | 1)?;
-        dev.reg_write(
-            REG_DTX_TX_CFG,
-            (dtx & !DtxTxCfg::BIT_TXEN) | DtxTxCfg::BIT_PONDIS_SOFT,
-        )
+        dev.reg_write(REG_DTX_TX_CFG, DtxTxCfg::disable_tx(dtx))
     }
 }
 
-fn standard_gpon_rxcfg(current: u32) -> u32 {
-    // Standard GPON RX config for the 0xFFFF chip revision.
-    // Preserve nmplm_staen, hecrtl_filt_cfg, up_sync_tag_dis and reserved bits.
-    const MASK: u32 = (1 << 8) | (1 << 7) | 0x0f;
-    (current & !MASK) | 0x010c
+fn gpon_rxcfg(current: u32, revision: ChipRevision) -> u32 {
+    (current & !URX_RXCFG_GPON_MASK) | revision.gpon_rxcfg_bits()
 }
 
 fn update_reg_bits(dev: &impl FppRegIo, reg: u32, mask: u32, value: u32) -> io::Result<()> {
@@ -266,15 +361,7 @@ pub(in crate::platform::zte_zx279201) fn capture_gpon_init_state(
     dev: &impl FppRegIo,
     profile: &LinkProfile,
 ) -> io::Result<SavedGponMacState> {
-    let mut saved = SavedGponMacState::capture(dev)?;
-    if profile.rx == Rx::StandardFfff {
-        saved.standard_rx = Some(StandardRxState {
-            alarm: dev.reg_read(REG_URX_ALARMCFG)?,
-            crc_filter: dev.reg_read(REG_URX_PLOAM_CRC_FILTER)?,
-            pon_power_polarity: dev.reg_read(REG_URX_PON_POWER)? & (1 << 30),
-        });
-    }
-    Ok(saved)
+    SavedGponMacState::capture_for_revision(dev, profile.revision)
 }
 
 pub(in crate::platform::zte_zx279201) fn configure_gpon_mac(
@@ -282,75 +369,92 @@ pub(in crate::platform::zte_zx279201) fn configure_gpon_mac(
     saved: &SavedGponMacState,
     profile: &LinkProfile,
 ) -> io::Result<()> {
-    let standard = profile.rx == Rx::StandardFfff;
     set_laser_enabled(dev, false)?;
     serdes::initialize(dev, profile.serdes)?;
-    dev.reg_write(REG_GIANT_FRAME_EN, 1)?;
-    if !standard {
-        // Preserve the legacy AV5 profile's optics behavior.
-        dev.reg_write(REG_OPT_CTRL_CFG, 0x0b)?;
-    }
-    dev.reg_write(REG_ROGUE_CFG0, 0)?;
-    configure_gpon_receiver(dev, saved.xgpon_sel, saved.urx_pon_201, profile)?;
-    init_gpon_scheduler(dev, saved.desp_in_fifo_gap)?;
+    configure_gpon_mac_core(dev, &saved.core, profile)?;
     set_laser_enabled(dev, false)
 }
 
-/// Program the shared GPON receiver after the backend has established SerDes readiness.
-pub(in crate::platform::zte_zx279201) fn configure_gpon_receiver(
+/// Program shared GPON MAC, URX, DTX, URSM, and DBA registers with TX parked.
+pub(in crate::platform::zte_zx279201) fn configure_gpon_mac_core(
     dev: &impl FppRegIo,
-    xgpon_sel: u32,
-    urx_pon_201: u32,
+    saved: &SavedGponMacCore,
     profile: &LinkProfile,
 ) -> io::Result<()> {
-    let is_8221 = profile.rx == Rx::Av5_8221;
-    let standard = profile.rx == Rx::StandardFfff;
-    let xgpon_sel = if is_8221 {
-        xgpon_sel & !((1 << 11) | (1 << 10) | GREG_XGPON_SEL_BIT_ORDER_EN)
-    } else {
-        (xgpon_sel & !((1 << 11) | (1 << 10))) | GREG_XGPON_SEL_BIT_ORDER_EN
-    };
-    dev.reg_write(REG_GREG_XGPON_SEL, xgpon_sel)?;
-    if is_8221 {
-        dev.reg_write(REG_URX_WIN_CFG, URX_WIN_CFG_8221)?;
-        dev.reg_write(REG_URX_OPT_RSTCFG, URX_OPT_RSTCFG_8221)?;
-        dev.reg_write(REG_URX_BCDR_RSTCFG, URX_BCDR_RSTCFG_8221)?;
-        dev.reg_write(REG_URX_BCDR_SETCFG, URX_BCDR_SETCFG_8221)?;
-        dev.reg_write(REG_URX_PONRST, URX_PONRST_8221)?;
-    } else if standard {
-        // Standard GPON receiver configuration (non-hybrid, 1x sampling).
-        dev.reg_write(REG_URX_ALARMCFG, 0x0344)?;
-        update_reg_bits(dev, REG_URX_PLOAM_CRC_FILTER, 1, 1)?;
-        dev.reg_write(
-            REG_URX_RXCFG,
-            standard_gpon_rxcfg(dev.reg_read(REG_URX_RXCFG)?),
-        )?;
-        dev.reg_write(REG_URX_WIN_CFG, 0x0004_1f1b)?;
-        dev.reg_write(REG_URX_PONRST, 0xa62c_9937)?;
-        update_reg_bits(dev, REG_URX_PON_POWER, 1 << 30, 1 << 30)?;
-        dev.reg_write(REG_URX_HUNT_TIME, URX_HUNT_TIME_FFFF)?;
-    } else {
-        dev.reg_write(REG_URX_WIN_CFG, URX_WIN_CFG_FFFF)?;
-        dev.reg_write(REG_URX_HUNT_TIME, URX_HUNT_TIME_FFFF)?;
-        dev.reg_write(REG_URX_PONRST, URX_PONRST_FFFF)?;
-    }
+    dev.reg_write(REG_GIANT_FRAME_EN, 1)?;
+    dev.reg_write(REG_DTX_PSYNC_CFG, GPON_PSYNC_VALUE)?;
+    dev.reg_write(REG_ROGUE_CFG0, 0)?;
+    configure_gpon_receiver(dev, saved, profile)?;
+    init_gpon_scheduler(dev, saved, profile)
+}
+
+/// Program the shared GPON receiver, packet length bounds, and DTX framing.
+pub(in crate::platform::zte_zx279201) fn configure_gpon_receiver(
+    dev: &impl FppRegIo,
+    saved: &SavedGponMacCore,
+    profile: &LinkProfile,
+) -> io::Result<()> {
+    let rev = profile.revision;
+    let is_8221 = rev.is_8221_family();
+
     dev.reg_write(REG_URX_TRDIS, u32::from(GPON_TEQD_FRAMES))?;
-    if !standard {
-        dev.reg_write(
-            REG_URX_RXCFG,
-            if is_8221 {
-                URX_RXCFG_DEFAULT
-            } else {
-                URX_RXCFG_FFFF
-            },
-        )?;
-    }
     dev.reg_write(REG_URX_DEL_CFG0, URX_DEL_CFG0_1ERR)?;
     if is_8221 {
         dev.reg_write(REG_URX_DEL_CFG1, URX_DEL_CFG0_1ERR)?;
+    }
+
+    update_reg_bits(
+        dev,
+        REG_URX_ALARMCFG,
+        URX_ALARMCFG_MASK,
+        URX_ALARMCFG_DEFAULT,
+    )?;
+    update_reg_bits(dev, REG_URX_PLOAM_CRC_FILTER, 1, 1)?;
+    dev.reg_write(REG_URX_RXCFG, gpon_rxcfg(saved.rxcfg, rev))?;
+    dev.reg_write(REG_URX_NBCDR, URX_NBCDR_DEFAULT)?;
+
+    if is_8221 {
+        dev.reg_write(REG_URX_WIN_CFG, URX_WIN_CFG_8221)?;
+        dev.reg_write(REG_URX_PONRST, URX_PONRST_8221)?;
+    } else {
+        dev.reg_write(REG_URX_WIN_CFG, URX_WIN_CFG_STANDARD_FFFF)?;
+        dev.reg_write(REG_URX_PONRST, URX_PONRST_STANDARD_FFFF)?;
+    }
+
+    dev.reg_write(REG_URSM_ETH_CFG_LEN, URSM_ETH_CFG_LEN_DEFAULT)?;
+    dev.reg_write(REG_URSM_OMCI_CFG_LEN, URSM_OMCI_CFG_LEN_DEFAULT)?;
+    dev.reg_write(REG_DTX_IDLE_LEVEL, DTX_IDLE_LEVEL_DEFAULT)?;
+    let dtx = dev.reg_read(REG_DTX_TX_CFG)?;
+    dev.reg_write(REG_DTX_TX_CFG, DtxTxCfg::apply_gpon_link_cfg(dtx, false))?;
+
+    update_reg_bits(
+        dev,
+        REG_URX_PON_POWER,
+        URX_PON_POWER_POL_BIT,
+        URX_PON_POWER_POL_BIT,
+    )?;
+    dev.reg_write(
+        REG_DESP_IN_FIFO_GAP,
+        (saved.desp_in_fifo_gap & !0xff) | DESP_IN_AFULL_GAP_DEFAULT,
+    )?;
+
+    if !is_8221 {
+        dev.reg_write(REG_URX_HUNT_TIME, URX_HUNT_TIME_FFFF)?;
+        dev.reg_write(
+            REG_GREG_XGPON_SEL,
+            saved.xgpon_sel | GREG_XGPON_SEL_BIT_ORDER_EN,
+        )?;
+    } else {
+        dev.reg_write(
+            REG_GREG_XGPON_SEL,
+            GREG_XGPON_SEL_8221_INIT | GREG_XGPON_SEL_BIT_ORDER_EN,
+        )?;
+        dev.reg_write(REG_URX_OPT_RSTCFG, URX_OPT_RSTCFG_8221)?;
+        dev.reg_write(REG_URX_BCDR_RSTCFG, URX_BCDR_RSTCFG_8221)?;
+        dev.reg_write(REG_URX_BCDR_SETCFG, URX_BCDR_SETCFG_8221)?;
         dev.reg_write(
             REG_URX_PON_201,
-            (urx_pon_201 & !URX_PON_201_SN_DUAL_ALLOCID_MASK)
+            (saved.urx_pon_201 & !URX_PON_201_SN_DUAL_ALLOCID_MASK)
                 | URX_PON_201_SYM_MODE_SEL
                 | URX_PON_201_SN_DUAL_ALLOCID_VAL,
         )?;
@@ -360,15 +464,17 @@ pub(in crate::platform::zte_zx279201) fn configure_gpon_receiver(
 
 pub(in crate::platform::zte_zx279201) fn init_gpon_scheduler(
     dev: &impl FppRegIo,
-    desp_in_fifo_gap: u32,
+    _saved: &SavedGponMacCore,
+    profile: &LinkProfile,
 ) -> io::Result<()> {
-    dev.reg_write(
-        REG_DESP_IN_FIFO_GAP,
-        (desp_in_fifo_gap & !0xff) | DESP_IN_AFULL_GAP_DEFAULT,
-    )?;
     dba_init_idle_maps(dev)?;
-    dev.reg_write(REG_DBA_PLOAM_CTRL, 0x11)?;
-    dev.reg_write(REG_DBA_TMCTRL, 0x0002_0000)?;
+    dev.reg_write(REG_DBA_PLO_BYTE_G, DBA_PLO_BYTE_G_DEFAULT)?;
+    if profile.revision.is_8221_family() {
+        dev.reg_write(REG_DBA_PLO_BYTE_G2, DBA_PLO_BYTE_G2_8221)?;
+        dev.reg_write(REG_DBA_SYM_GPON_CFG, 0)?;
+    }
+    dev.reg_write(REG_DBA_PLOAM_CTRL, DBA_PLOAM_CTRL_STATIC_BWMAP)?;
+    dev.reg_write(REG_DBA_TMCTRL, DBA_TMCTRL_STATIC_BWMAP)?;
     set_urx_tcont_entry(dev, GPON_ALLOC_ID_SN, 0xfe, true)?;
     dev.reg_write(REG_RSMCON_0_G_FPP, RSMCON_OMCI_HW_CRC)?;
     dev.reg_write(REG_MOPC_EN, 1)
@@ -385,6 +491,26 @@ impl DtxTxCfg {
     pub const BIT_FECEN: u32 = 1 << 3;
     pub const BIT_AESEN: u32 = 1 << 4;
     pub const BIT_ORDER: u32 = 1 << 5;
+
+    /// Apply GPON DTX framing bits while preserving TX gate bits.
+    pub const fn apply_gpon_link_cfg(raw: u32, tx_fec_en: bool) -> u32 {
+        let base = (raw | Self::BIT_ORDER | Self::BIT_AESEN | Self::BIT_SCREN) & !Self::BIT_FECEN;
+        if tx_fec_en {
+            base | Self::BIT_FECEN
+        } else {
+            base
+        }
+    }
+
+    /// Enable GPON DTX (ORDER | AESEN | SCREN | TXEN, FEC=0, PONDIS_SOFT=0).
+    pub const fn enable_tx(raw: u32) -> u32 {
+        (Self::apply_gpon_link_cfg(raw, false) | Self::BIT_TXEN) & !Self::BIT_PONDIS_SOFT
+    }
+
+    /// Disable GPON DTX fail-closed (TXEN=0, PONDIS_SOFT=1).
+    pub const fn disable_tx(raw: u32) -> u32 {
+        (raw & !Self::BIT_TXEN) | Self::BIT_PONDIS_SOFT
+    }
 
     pub fn pondis_soft(self) -> bool {
         self.0 & Self::BIT_PONDIS_SOFT != 0
@@ -521,10 +647,158 @@ pub fn decode_omci_eth_frame(tag: u16, frame: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+    use std::{cell::RefCell, collections::BTreeMap};
+
+    struct MockMacRegs {
+        regs: RefCell<BTreeMap<u32, u32>>,
+        writes: RefCell<Vec<(u32, u32)>>,
+    }
+
+    impl MockMacRegs {
+        fn new(initial: &[(u32, u32)]) -> Self {
+            let mut regs = BTreeMap::new();
+            regs.insert(REG_DBA_CBAC, DBA_CBAC_CBARDY_G);
+            regs.insert(REG_DBA_BWMST, 1);
+            regs.insert(REG_URX_IND_STA, 1);
+            for &(addr, val) in initial {
+                regs.insert(addr, val);
+            }
+            Self {
+                regs: RefCell::new(regs),
+                writes: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn get(&self, addr: u32) -> u32 {
+            self.regs.borrow().get(&addr).copied().unwrap_or(0)
+        }
+    }
+
+    impl FppRegIo for MockMacRegs {
+        fn reg_read(&self, addr: u32) -> io::Result<u32> {
+            Ok(self.get(addr))
+        }
+
+        fn reg_write(&self, addr: u32, value: u32) -> io::Result<()> {
+            self.writes.borrow_mut().push((addr, value));
+            let stored = if addr == REG_DBA_CBAC {
+                (value & DBA_CBAC_RW_MASK) | DBA_CBAC_CBARDY_G
+            } else {
+                value
+            };
+            self.regs.borrow_mut().insert(addr, stored);
+            Ok(())
+        }
+
+        fn with_register_transaction<T>(
+            &self,
+            run: impl FnOnce() -> io::Result<T>,
+        ) -> io::Result<T> {
+            run()
+        }
+    }
 
     #[test]
-    fn standard_gpon_preserves_unrelated_rxcfg_fields() {
-        assert_eq!(standard_gpon_rxcfg(0), 0x010c);
-        assert_eq!(standard_gpon_rxcfg(0xa5a5_02ff), 0xa5a5_037c);
+    fn gpon_rxcfg_preserves_unrelated_fields_and_distinguishes_rev0() {
+        assert_eq!(gpon_rxcfg(0, ChipRevision::StandardFfff), 0x010c);
+        assert_eq!(gpon_rxcfg(0, ChipRevision::Rev8221), 0x010c);
+        assert_eq!(gpon_rxcfg(0, ChipRevision::Rev0), 0x0008);
+        assert_eq!(
+            gpon_rxcfg(0xa5a5_02ff, ChipRevision::StandardFfff),
+            0xa5a5_037c
+        );
+        assert_eq!(gpon_rxcfg(0xa5a5_02ff, ChipRevision::Rev0), 0xa5a5_0278);
+    }
+
+    #[test]
+    fn dtx_tx_cfg_helpers_match_gpon_link_cfg_and_laser_gates() {
+        assert_eq!(DtxTxCfg::apply_gpon_link_cfg(0x05, false), 0x35);
+        assert_eq!(DtxTxCfg::apply_gpon_link_cfg(0x0d, false), 0x35);
+        assert_eq!(DtxTxCfg::apply_gpon_link_cfg(0x05, true), 0x3d);
+        assert_eq!(DtxTxCfg::enable_tx(0x05), 0x36);
+        assert_eq!(DtxTxCfg::enable_tx(0x0d), 0x36);
+        assert_eq!(DtxTxCfg::disable_tx(0x36), 0x35);
+    }
+
+    #[test]
+    fn standard_ffff_init_programs_gpon_regs_and_restores_cleanly() {
+        let initial = [
+            (REG_DTX_TX_CFG, 0x05),
+            (REG_DTX_IDLE_LEVEL, 0x01a0_0080),
+            (REG_URSM_ETH_CFG_LEN, 0x0040_3fff),
+            (REG_URSM_OMCI_CFG_LEN, 0x0030_07bc),
+            (REG_URX_NBCDR, 0x0001_0404),
+            (REG_URX_ALARMCFG, 0x1234_0000),
+            (REG_URX_PON_POWER, 0x0000_0055),
+            (REG_DESP_IN_FIFO_GAP, 0x0001_0020),
+            (REG_GREG_XGPON_SEL, 0x0000_0654),
+            (REG_DBA_PLO_BYTE_G, 0x2100_2100),
+        ];
+        let dev = MockMacRegs::new(&initial);
+        let profile = profile::resolve(Board::G7615Av5, 0xffff_ffff, PonMode::Gpon).unwrap();
+        let saved = SavedGponMacCore::capture(&dev, profile.revision).unwrap();
+        configure_gpon_mac_core(&dev, &saved, profile).unwrap();
+
+        assert_eq!(dev.get(REG_URX_NBCDR), URX_NBCDR_DEFAULT);
+        assert_eq!(dev.get(REG_URX_WIN_CFG), URX_WIN_CFG_STANDARD_FFFF);
+        assert_eq!(dev.get(REG_URX_PONRST), URX_PONRST_STANDARD_FFFF);
+        assert_eq!(dev.get(REG_URX_RXCFG), URX_RXCFG_GPON_NONZERO);
+        assert_eq!(dev.get(REG_URX_ALARMCFG), 0x1234_0344);
+        assert_eq!(dev.get(REG_URX_PLOAM_CRC_FILTER), 1);
+        assert_eq!(dev.get(REG_URX_PON_POWER), 0x4000_0055);
+        assert_eq!(dev.get(REG_URSM_ETH_CFG_LEN), URSM_ETH_CFG_LEN_DEFAULT);
+        assert_eq!(dev.get(REG_URSM_OMCI_CFG_LEN), URSM_OMCI_CFG_LEN_DEFAULT);
+        assert_eq!(dev.get(REG_DTX_IDLE_LEVEL), DTX_IDLE_LEVEL_DEFAULT);
+        assert_eq!(dev.get(REG_DTX_TX_CFG), 0x35);
+        assert_eq!(dev.get(REG_DESP_IN_FIFO_GAP), 0x0001_0015);
+        assert_eq!(dev.get(REG_URX_HUNT_TIME), URX_HUNT_TIME_FFFF);
+        assert_eq!(dev.get(REG_GREG_XGPON_SEL), 0x0000_0754);
+        assert_eq!(dev.get(REG_DBA_PLO_BYTE_G), DBA_PLO_BYTE_G_DEFAULT);
+        assert_eq!(dev.get(REG_DBA_PLOAM_CTRL), DBA_PLOAM_CTRL_STATIC_BWMAP);
+        assert!(!dev
+            .writes
+            .borrow()
+            .iter()
+            .any(|&(addr, _)| addr == REG_OPT_CTRL_CFG));
+        let pos = |reg| {
+            dev.writes
+                .borrow()
+                .iter()
+                .position(|&(addr, _)| addr == reg)
+                .unwrap()
+        };
+        assert!(pos(REG_URX_RXCFG) < pos(REG_URX_NBCDR));
+        assert!(pos(REG_URX_NBCDR) < pos(REG_URX_WIN_CFG));
+
+        saved.restore_checked(&dev).unwrap();
+        for &(addr, val) in &initial {
+            assert_eq!(dev.get(addr), val, "reg {addr:#08x} was not restored");
+        }
+    }
+
+    #[test]
+    fn rev0_and_rev8221_program_8221_extras_and_distinct_rxcfg() {
+        for (chip_id, expected_rxcfg) in [
+            (0x0000_0001u32, URX_RXCFG_GPON_REV0),
+            (0x201d_0001u32, URX_RXCFG_GPON_NONZERO),
+        ] {
+            let dev = MockMacRegs::new(&[(REG_DTX_TX_CFG, 0x05)]);
+            let profile = profile::resolve(Board::Generic, chip_id, PonMode::Gpon).unwrap();
+            let saved = SavedGponMacCore::capture(&dev, profile.revision).unwrap();
+            configure_gpon_mac_core(&dev, &saved, profile).unwrap();
+
+            assert_eq!(dev.get(REG_URX_RXCFG), expected_rxcfg);
+            assert_eq!(dev.get(REG_GREG_XGPON_SEL), GREG_XGPON_SEL_8221_INIT);
+            assert_eq!(dev.get(REG_URX_NBCDR), URX_NBCDR_DEFAULT);
+            assert_eq!(dev.get(REG_URX_WIN_CFG), URX_WIN_CFG_8221);
+            assert_eq!(dev.get(REG_URX_PONRST), URX_PONRST_8221);
+            assert_eq!(dev.get(REG_URX_DEL_CFG1), URX_DEL_CFG0_1ERR);
+            assert_eq!(dev.get(REG_URX_OPT_RSTCFG), URX_OPT_RSTCFG_8221);
+            assert_eq!(dev.get(REG_URX_BCDR_RSTCFG), URX_BCDR_RSTCFG_8221);
+            assert_eq!(dev.get(REG_URX_BCDR_SETCFG), URX_BCDR_SETCFG_8221);
+            assert_eq!(dev.get(REG_DBA_PLO_BYTE_G), DBA_PLO_BYTE_G_DEFAULT);
+            assert_eq!(dev.get(REG_DBA_PLO_BYTE_G2), DBA_PLO_BYTE_G2_8221);
+            assert_eq!(dev.get(REG_DBA_SYM_GPON_CFG), 0);
+        }
     }
 }
